@@ -24,15 +24,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from typing import Any
 
 try:  # loaded as a package by Hermes (submodule_search_locations=[plugin_dir])
-    from . import audit, bank, contract
+    from . import audit, bank, contract, jobs
     from .bank import Resolution
 except ImportError:  # imported as a top-level module: tests, ad-hoc probes
     import audit  # type: ignore[no-redef]
     import bank  # type: ignore[no-redef]
     import contract  # type: ignore[no-redef]
+    import jobs  # type: ignore[no-redef]
     from bank import Resolution  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
@@ -43,7 +46,10 @@ SESSION_TASK_ACTIONS = {"prompt", "fanout", "resume"}
 SYSTEM_PROMPT = """## dsh 调度
 - 用户更愿意把开发任务交给 dsh 执行，而不是自己动手写代码。
 - cwd 决定记忆库。任务落在项目目录（有独立 bank）时：必须显式传绝对 cwd，任务里写【派活说明】和【验收】，结束时交【收工回执】。
-- 其他目录不限制；工具按能力选（要取消/审批/进度用 dsh_session，一次过用 dsh_agent）。"""
+- 其他目录不限制；工具按能力选（要取消/审批/进度用 dsh_session，一次过用 dsh_agent）。
+- 长任务（估计超过 8 分钟）：task 开头加 [后台]，插件会立刻返回 job 号并在结束时把结果送回来。派出去后不要 sleep、不要轮询、不要反复查，直接告诉用户"已在后台跑，完成会说"，然后结束本轮。
+- 查后台任务进度：read_file ~/.hermes/state/dsh-jobs/<job>.json；取消：写一个同名 .cancel 文件。
+- 收到以「[dsh 后台]」开头的消息，就是后台任务的结果，接着验收即可，不要重复派活。"""
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -163,8 +169,43 @@ def _resolve_target(tool: str, args: dict) -> tuple[str, bool, bool]:
 
 # ── hooks ────────────────────────────────────────────────────────────────────
 
+def _session_key() -> str:
+    """The Hermes session this hook runs for, used later to deliver the answer."""
+    try:
+        from gateway.session_context import bound_session_key
+
+        return str(bound_session_key() or "")
+    except Exception:  # noqa: BLE001 - no host context (tests, ad-hoc probes)
+        return ""
+
+
+def _timeout_of(args: dict) -> float:
+    try:
+        value = float(args.get("timeout_s") or jobs.DEFAULT_TIMEOUT_S)
+    except (TypeError, ValueError):
+        return float(jobs.DEFAULT_TIMEOUT_S)
+    return max(60.0, min(1800.0, value))
+
+
+def _offload(args: dict, cwd: str, res: Resolution) -> str:
+    job = jobs.submit(
+        task=jobs.strip_marker(str(args.get("task") or "")),
+        cwd=cwd,
+        bank_name=str(res.bank or ""),
+        session_key=_session_key(),
+        timeout_s=_timeout_of(args),
+        has_brief=True,
+    )
+    logger.info("dsh-delegation: offloaded %s (bank=%s cwd=%s)", job["id"], job["bank"], cwd)
+    return jobs.notice(job)
+
+
 def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | None:
-    """Block or rewrite a dsh call that would write into a project bank."""
+    """Block or rewrite a dsh call that would write into a project bank.
+
+    A `dsh_agent` call whose task starts with [后台] is not run in the turn at
+    all: it becomes a background job whose answer is injected later.
+    """
     if tool_name not in DSH_TOOLS or not isinstance(args, dict):
         return None
     if tool_name == "dsh_session" and _action(args) not in (SESSION_TASK_ACTIONS | {"start"}):
@@ -172,25 +213,29 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
     if tool_name == "dsh_session" and _action(args) == "resume" and not _tasks_of(args):
         return None  # reattaching a session creates nothing
 
+    offload = tool_name == "dsh_agent" and jobs.has_marker(args.get("task"))
     effective_cwd, explicit, _known = _resolve_target(tool_name, args)
     needed, res = bank.guard_needed(effective_cwd)
-    if not needed:
+    if not needed and not offload:
         return None
 
     problems: list[str] = []
-    if not explicit:
-        problems.append(f"没有显式传 cwd（会落到 {effective_cwd}）")
-    elif not os.path.isabs(effective_cwd):
-        problems.append(f"cwd 必须是绝对路径：{effective_cwd}")
-    elif not os.path.isdir(effective_cwd):
-        problems.append(f"cwd 目录不存在：{effective_cwd}")
+    if needed:
+        if not explicit:
+            problems.append(f"没有显式传 cwd（会落到 {effective_cwd}）")
+        elif not os.path.isabs(effective_cwd):
+            problems.append(f"cwd 必须是绝对路径：{effective_cwd}")
+        elif not os.path.isdir(effective_cwd):
+            problems.append(f"cwd 目录不存在：{effective_cwd}")
+    elif offload and not os.path.isdir(effective_cwd):
+        problems.append(f"后台任务的 cwd 必须是已存在的绝对目录：{effective_cwd}")
 
     tasks = _tasks_of(args) if _is_task_call(tool_name, args) else []
-    if tasks and args.get("session_id") and all(contract.is_receipt_only(t) for t in tasks):
+    if needed and tasks and args.get("session_id") and all(contract.is_receipt_only(t) for t in tasks):
         # continuing an existing session only to collect the receipt: no new work,
         # no new bank binding, so the brief/acceptance gate must not fire here.
         return None
-    if _is_task_call(tool_name, args):
+    if needed and _is_task_call(tool_name, args):
         if not tasks:
             problems.append("没有 task")
         else:
@@ -225,6 +270,8 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
                 rewritten.append(item)
         if changed:
             new_args["tasks"] = rewritten
+    if offload:
+        return _block(_offload(new_args, effective_cwd, res))
     if changed:
         logger.info("dsh-delegation: appended receipt request (bank=%s cwd=%s)", res.bank, res.cwd)
         return {"action": "modify", "args": new_args}
@@ -292,6 +339,8 @@ def transform_tool_result(tool_name: str, args: dict | None = None, result: Any 
     if not _is_task_call(tool_name, args):
         return None  # start/list/events/... carry no answer and owe no receipt
     payload, text, session_id = _result_text(result)
+    if jobs.looks_like_job_notice(text):
+        return None  # offloaded: the real answer arrives later as an injected message
     if payload.get("timed_out") or payload.get("ok") is False:
         return None  # the run failed or was cut short: nothing was delivered to receipt
     needed, _res = bank.guard_needed(_resolve_target(tool_name, args)[0])
@@ -345,6 +394,8 @@ def post_tool_call(tool_name: str, args: dict | None = None, result: Any = None,
     """One JSON record per call: enough to audit bank routing and receipt coverage."""
     if tool_name not in DSH_TOOLS or not isinstance(args, dict):
         return
+    if tool_name == "dsh_agent" and jobs.has_marker(args.get("task")):
+        return  # offloaded: jobs.py writes the record when the run ends
     effective_cwd, explicit, known_session = _resolve_target(tool_name, args)
     needed, res = bank.guard_needed(effective_cwd)
     payload, text, session_id = _result_text(_strip_contract_note(result))
@@ -412,6 +463,36 @@ def post_tool_call(tool_name: str, args: dict | None = None, result: Any = None,
 
 # ── registration ─────────────────────────────────────────────────────────────
 
+def _wire_jobs(ctx: Any) -> None:
+    """Connect background jobs to the host: deliver answers, recover after restart."""
+
+    def inject(text: str, session_key: str) -> bool:
+        if not session_key:
+            return False
+        try:
+            return bool(ctx.inject_message(text, **{"session_key": session_key}))
+        except TypeError:  # host without the session_key argument
+            try:
+                return bool(ctx.inject_message(text))
+            except Exception:  # noqa: BLE001
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    jobs.configure(inject)
+
+    def recover() -> None:
+        time.sleep(5)  # let the host bind its injector before replaying
+        try:
+            delivered = jobs.deliver_pending()
+            if delivered:
+                logger.info("dsh-delegation: re-delivered %d finished job(s) after restart", delivered)
+        except Exception:  # noqa: BLE001
+            logger.warning("dsh-delegation: job recovery failed", exc_info=True)
+
+    threading.Thread(target=recover, name="dsh-jobs-recover", daemon=True).start()
+
+
 def register(ctx: Any) -> None:
     ctx.register_hook("pre_tool_call", pre_tool_call)
     ctx.register_hook("transform_tool_result", transform_tool_result)
@@ -424,3 +505,7 @@ def register(ctx: Any) -> None:
         )
     except Exception as exc:  # older Hermes without prompt sections
         logger.debug("dsh-delegation: system prompt section unavailable: %s", exc)
+    try:
+        _wire_jobs(ctx)
+    except Exception:  # noqa: BLE001 - background jobs are optional, hooks are not
+        logger.warning("dsh-delegation: background jobs unavailable", exc_info=True)

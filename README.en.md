@@ -23,6 +23,23 @@ It is a guard that runs before and after each delegated task. It does not write 
 | Hindsight | stores memory in banks | the archive room |
 | this plugin | checks the handover | the paperwork rule |
 
+```
+TUI / CLI / Telegram / WeChat / DingTalk / cron
+                 │
+                 ▼
+   Hermes ── memory ──► Hindsight bank "hermes"      (shared shelf)
+     │
+     │ plugin `dsh`         → dsh_agent / dsh_session
+     │ plugin `this plugin` → 3 hooks: cwd→bank, receipt, audit
+     ▼
+   dsh (writes code, runs tests) ── memory ──► Hindsight banks
+     │                                          coding-agent::<repo>  (one per repo)
+     ▼
+   repos on disk  ~/project/a  ~/project/b  …
+```
+
+Two things this picture usually gets wrong: the repos live on disk while the banks live in Hindsight (they are linked only by the `cwd → bank` rule), and only Hermes has entrances — WeChat, DingTalk and the rest talk to Hermes, never to dsh.
+
 ## What it requires (only for project banks)
 
 1. An explicit working directory — never left for dsh to guess.
