@@ -5,9 +5,9 @@
 
 ## 1. 结论
 
-**可以用于真实项目开发。** 单元 78 个用例全绿；真实链路 8 个场景全部通过（其中 3 个场景在测试中被发现有问题并已修复）。不覆盖"给别人发布"所需的三项（安装链路、跨平台、长任务）。
+**可以用于真实项目开发。** 单元 96 个用例全绿；真实链路 8 个场景全部通过（其中 3 个场景在测试中被发现有问题并已修复）。不覆盖"给别人发布"所需的三项（安装链路、跨平台、长任务）。
 
-## 2. 单元层（`python3 -m unittest discover -s tests` → 78 passed）
+## 2. 单元层（`python3 -m unittest discover -s tests` → 96 passed）
 
 | 文件 | 覆盖 |
 |---|---|
@@ -69,11 +69,33 @@ hermes plugins update  hermes-dsh-delegation                  # 升级到最新 
 - 实测记录：install 输出 `Cloning https://github.com/jssda/hermes-dsh-delegation.git…` → `Installed … /home/dev/.hermes/plugins/hermes-dsh-delegation` → `enabled` → `Gateway reloaded plugins`；`plugins doctor` 报 `manifest: … 0.3.8 (standalone)`、`0 tool(s), 3 hook(s)`；从安装副本跑 `unittest discover -s tests` 81 全绿；真实项目任务仍出「回执完整」。随后一次 `plugins update` 把 `e56d5ed..c2a4cec` fast-forward 到 0.3.9 并自动 reload。
 - **开发流程**：改 `~/project/hermes-dsh-delegation` 这个克隆 → `git push` → `hermes plugins update hermes-dsh-delegation`。安装副本是独立克隆，直接改它会在下次 update 时被覆盖。
 
-## 7. 复跑方法
+## 7. 后台通道（0.4.0）
+
+任务文本以 `[后台]` 开头时，`dsh_agent` 不在本轮执行：插件自己起 `dsh --profile headless --json`，把状态折进 `~/.hermes/state/dsh-jobs/<id>.json`，结束时用 `ctx.inject_message` 把答案送回同一会话。
+
+实测（真实任务，非模拟）：
+
+| 项 | 结果 |
+|---|---|
+| 派活返回 | 调用立刻返回任务号（<1s），本轮结束 |
+| 进度文件 | 12s 时 `running / turns=1 / step_start turn=1 / elapsed_s=42.3` |
+| 收工 | 52.2s，`status=done`，`last_tool=bash`，回执完整 |
+| 送达 | `delivered=true`，消息以 `[dsh 后台] ab0d10 完成 …` 出现在会话里 |
+| 独立复核 | 根目录 5 个 .py、tests/ 5 个、递归 11 个，与 dsh 自报一致 |
+| 审计 | 一条 `status=async, async=true, job_id=ab0d10, receipt_complete=true` |
+
+前提与限制：
+
+- 配置必须有 `plugins.entries.hermes-dsh-delegation.allow_gateway_injection: true`（缺省为关，缺失时任务照跑但不会自动送达）。
+- 只支持 `dsh_agent`；`dsh_session` 仍同步。
+- 进度是文件轮询，不是推送式流；dsh 不吐事件时只有"运行中"。
+- 启动时补投"已完成但没送到"的 job；进程重启会丢在途任务的送达。
+
+## 8. 复跑方法
 
 ```bash
 cd ~/project/hermes-dsh-delegation
-python3 -m unittest discover -s tests          # 78 个用例，无需 Hermes/dsh/Key
+python3 -m unittest discover -s tests          # 96 个用例，无需 Hermes/dsh/Key
 python3 scripts/report.py                      # 审计汇总（--json / --dir）
 hermes plugins disable hermes-dsh-delegation && hermes plugins enable hermes-dsh-delegation
 ```
