@@ -102,7 +102,7 @@ Same rules Hindsight uses, in order: no config → do nothing; outside `optInPat
 
 - Hooks Hermes-side calls only; running `dsh` by hand is unaffected.
 - Memory boundary only — **not a sandbox**. In dsh's default permission preset its `write` tool reached paths outside the workspace in testing.
-- One tool call is capped at 600 s by Hermes; split long tasks.
+- A single call is capped at `timeout_s` 600 s **by the dsh plugin**, not by Hermes; pass a larger value (max 1800) or split the task and resume with the session id.
 - Two runs in the same directory at once can come back "successful but empty" (a dsh issue); the plugin labels it instead of calling it a missing receipt.
 - It guarantees structure, not honesty.
 
