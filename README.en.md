@@ -60,6 +60,25 @@ Anywhere else — a scratch directory, a one-off script — it does nothing at a
 
 After fixing that, the model sees `[contract] 回执完整` when the receipt is complete, and every call leaves one JSON record in `~/.hermes/state/dsh-calls/` (`scripts/report.py` summarises them).
 
+## Long tasks: dispatch and stop
+
+A dsh tool call is synchronous — the turn waits for it, up to 30 minutes. Prefix the task with `[后台]` and the call is not executed in the turn: it becomes a background job, the tool returns a job id immediately, and the finished answer is injected back into the session as a `[dsh 后台] …` message.
+
+- Progress: read `~/.hermes/state/dsh-jobs/<id>.json` (status, turns, last tool, elapsed).
+- Cancel: write `<id>.cancel` next to it.
+- Restart: finished jobs that never reached the session are re-delivered on plugin load.
+
+This needs one config line, otherwise the job runs but nothing is delivered:
+
+```yaml
+plugins:
+  entries:
+    hermes-dsh-delegation:
+      allow_gateway_injection: true
+```
+
+Only `dsh_agent` is offloadable today; `dsh_session` stays synchronous.
+
 ## Requirements
 
 Hermes `>= 0.22` (three hooks), the `dsh` plugin (`haroon0x/hermes-dsh`, 2.x) for `dsh_agent`/`dsh_session`, the dsh CLI, and — optional but the point of all this — Hindsight. Without Hindsight there are no project banks, so the plugin stays silent.
