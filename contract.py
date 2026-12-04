@@ -24,8 +24,12 @@ RECEIPT_CLOSE = "【/收工回执】"
 
 RECEIPT_FIELDS = ("改动", "项目记忆", "通用结论", "未确认")
 
+# First line of RECEIPT_TEMPLATE; its presence is what tells "the template is
+# already attached" from "the task merely mentions the receipt".
+TEMPLATE_HEADER = "输出要求（属于任务的一部分，必须遵守）"
+
 RECEIPT_TEMPLATE = f"""
-────────── 输出要求（属于任务的一部分，必须遵守） ──────────
+────────── {TEMPLATE_HEADER} ──────────
 你的最后一次回答必须以这 6 行结尾，一行一个字段：
 
 {RECEIPT_OPEN}
@@ -85,11 +89,28 @@ def missing_prompt_sections(task: str) -> list[str]:
 
 
 def append_receipt_request(task: str) -> tuple[str, bool]:
-    """Append the receipt template once. Returns (task, changed)."""
-    if RECEIPT_OPEN in task:
+    """Append the receipt template once. Returns (task, changed).
+
+    "Once" means the canonical template, not merely the marker: a task that
+    mentions 【收工回执】 while describing its own format must not silently take
+    the template's place (``pre_tool_call`` blocks that case instead).
+    """
+    if has_canonical_template(task):
         return task, False
     body = task.rstrip() + "\n\n" + RECEIPT_TEMPLATE + "\n"
     return body, True
+
+
+def has_canonical_template(task: str) -> bool:
+    """The six-line template this plugin appends, by its header line."""
+    return TEMPLATE_HEADER in task and RECEIPT_OPEN in task
+
+
+def has_receipt_spec(task: str) -> bool:
+    """Any 【收工回执】 section, canonical or hand-written."""
+    if not isinstance(task, str):
+        return False
+    return RECEIPT_OPEN in task or RECEIPT_CLOSE in task
 
 
 _RECEIPT_RE = re.compile(re.escape(RECEIPT_OPEN) + r"(.*?)(?:" + re.escape(RECEIPT_CLOSE) + r"|\Z)", re.S)

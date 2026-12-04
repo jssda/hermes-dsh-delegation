@@ -108,6 +108,13 @@ def _fmt_missing(res: Resolution, problems: list[str]) -> str:
         f"  3) task 里加一段 {contract.ACCEPT_MARK}<验收命令，例如 pytest、npm test>",
         "其他目录（不写项目记忆）不受此限制。",
     ]
+    if any(contract.RECEIPT_OPEN in p for p in problems):
+        lines[lines.index("其他目录（不写项目记忆）不受此限制。"):] = [
+            f"  4) 删掉 task 里自己写的 {contract.RECEIPT_OPEN} 段，"
+            "把其中额外要的信息挪进正文或【验收】（例如「回执里要写迁移版本」→ 变成【验收】的一条）",
+            "     回执的 6 行格式由插件统一追加，任务里不要自己定义，否则「通用结论」字段永远收不到。",
+            "其他目录（不写项目记忆）不受此限制。",
+        ]
     return "\n".join(lines)
 
 
@@ -243,6 +250,14 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
                 missing = contract.missing_prompt_sections(task)
                 if missing:
                     problems.append("task 缺少 " + "、".join(missing))
+                elif contract.has_receipt_spec(task) and not contract.has_canonical_template(task):
+                    # A hand-written 【收工回执】 section silently replaces the
+                    # template: no 通用结论 field, so nothing can flow back to the
+                    # shared bank and the run reads as a missing receipt.
+                    problems.append(
+                        "task 自己定义了【收工回执】格式（插件不会覆盖它）；"
+                        "自定义格式里没有「通用结论」，这次跑完也收不回通用记忆"
+                    )
 
     if problems:
         return _block(_fmt_missing(res, problems))

@@ -88,6 +88,35 @@ class HookTest(unittest.TestCase):
         self.assertIn("【收工回执】", rewritten)
         self.assertTrue(rewritten.startswith("改 bug"))
 
+    def test_task_with_own_receipt_spec_is_blocked(self) -> None:
+        # A hand-written 【收工回执】 section used to silence the template: the run
+        # then answered in its own format and no 通用结论 could ever be parsed.
+        task = (
+            "实现上传\n【派活说明】读规格文档\n【验收】gradlew test\n"
+            "【收工回执】要写：改了哪些文件、迁移版本、测试用例数"
+        )
+        result = plugin.pre_tool_call("dsh_agent", {"task": task, "cwd": str(self.repo)})
+        self.assertEqual(result["action"], "block")
+        self.assertIn("【收工回执】", result["message"])
+        self.assertIn("通用结论", result["message"])
+
+    def test_task_with_canonical_template_is_not_reappended(self) -> None:
+        task = "实现上传\n【派活说明】x\n【验收】y\n\n" + plugin.contract.RECEIPT_TEMPLATE
+        self.assertTrue(plugin.contract.has_canonical_template(task))
+        result = plugin.pre_tool_call("dsh_agent", {"task": task, "cwd": str(self.repo)})
+        self.assertIsNone(result)  # already carries the template: no rewrite, no block
+
+    def test_append_is_idempotent_on_the_template_only(self) -> None:
+        first, changed = plugin.contract.append_receipt_request("任务\n【派活说明】x\n【验收】y")
+        self.assertTrue(changed)
+        again, changed_again = plugin.contract.append_receipt_request(first)
+        self.assertFalse(changed_again)
+        self.assertEqual(again, first)
+        # a bare mention is not the template: the caller still appends
+        mention = "任务\n【派活说明】x\n【验收】y\n【收工回执】要写：改动"
+        self.assertTrue(plugin.contract.has_receipt_spec(mention))
+        self.assertFalse(plugin.contract.has_canonical_template(mention))
+
     def test_non_project_call_is_untouched(self) -> None:
         self.assertIsNone(plugin.pre_tool_call("dsh_agent", {"task": "写个脚本", "cwd": str(self.outside)}))
 
