@@ -27,6 +27,10 @@ def state_dir() -> Path:
 def write(record: dict) -> Path | None:
     """Append one JSON record. Failures are swallowed — auditing must not break a turn."""
     try:
+        record = dict(record)
+        record.setdefault("offload_reason", None)
+        record.setdefault("transport", None)
+        record.setdefault("poll_blocked", False)
         directory = state_dir()
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         tool = str(record.get("tool") or "dsh").replace("/", "-")

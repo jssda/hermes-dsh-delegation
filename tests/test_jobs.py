@@ -75,8 +75,13 @@ class JobLifecycle(unittest.TestCase):
         os.environ["HERMES_DSH_DELEGATION_JOB_DIR"] = str(root / "state" / "dsh-jobs")
         self.delivered: list[tuple[str, str]] = []
         jobs.configure(lambda text, key: self.delivered.append((text, key)) or True)
+        # This module exercises the background channel itself, so pretend the
+        # host allows injection even though the test process has no Hermes.
+        self._old_injection = plugin.config.injection_enabled
+        plugin.config.injection_enabled = lambda: True  # type: ignore[assignment]
 
     def tearDown(self) -> None:
+        plugin.config.injection_enabled = self._old_injection  # type: ignore[assignment]
         jobs.configure(None)
         for key, value in self._env.items():
             if value is None:
