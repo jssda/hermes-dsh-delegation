@@ -2,7 +2,7 @@
 
 When Hermes hands development work to dsh, keep project memory out of the wrong place — and make dsh report back properly.
 
-It is a guard that runs before and after each delegated task. It does not write code and it adds no new tools.
+It is a guard that runs before and after each delegated task. It does not write code. It also adds three read-only tools for listing dsh sessions and reading their transcripts by turn.
 
 > The Chinese [`README.md`](README.md) is the full guide (scenarios, step-by-step setup, troubleshooting). This file is a shorter English version.
 
@@ -87,7 +87,7 @@ Hermes `>= 0.22` (three hooks), the `dsh` plugin (`haroon0x/hermes-dsh`, 2.x) fo
 
 ```bash
 hermes plugins install jssda/hermes-dsh-delegation --enable
-hermes plugins doctor hermes-dsh-delegation     # expect: 0 tool(s), 3 hook(s)
+hermes plugins doctor hermes-dsh-delegation     # expect: 3 tool(s), 3 hook(s)
 hermes plugins update hermes-dsh-delegation     # upgrade later
 ```
 

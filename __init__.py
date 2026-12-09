@@ -6,8 +6,10 @@ which bank receives the run *from that cwd*. Nothing in the tool schema protects
 that boundary, so a task can silently land in a project bank without the context
 it needs — or in the shared bank when the work belonged to a project.
 
-This plugin registers no tools. It hooks the two calls and, only when the run
-would write into a project bank, requires:
+It also registers three read-only tools for inspecting dsh session transcripts:
+`dsh_sessions`, `dsh_read` and `dsh_detail`. They never write memory. The hooks
+still apply only to the two dsh calls and, only when the run would write into a
+project bank, require:
 
     * an explicit absolute cwd (the bank follows it),
     * 【派活说明】 — the context Hermes decided the agent needs,
@@ -29,13 +31,14 @@ import time
 from typing import Any
 
 try:  # loaded as a package by Hermes (submodule_search_locations=[plugin_dir])
-    from . import audit, bank, contract, jobs
+    from . import audit, bank, contract, jobs, transcript
     from .bank import Resolution
 except ImportError:  # imported as a top-level module: tests, ad-hoc probes
     import audit  # type: ignore[no-redef]
     import bank  # type: ignore[no-redef]
     import contract  # type: ignore[no-redef]
     import jobs  # type: ignore[no-redef]
+    import transcript  # type: ignore[no-redef]
     from bank import Resolution  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
@@ -49,6 +52,7 @@ SYSTEM_PROMPT = """## dsh 调度
 - 其他目录不限制；工具按能力选（要取消/审批/进度用 dsh_session，一次过用 dsh_agent）。
 - 长任务（估计超过 8 分钟）：task 开头加 [后台]，插件会立刻返回 job 号并在结束时把结果送回来。派出去后不要 sleep、不要轮询、不要反复查，直接告诉用户"已在后台跑，完成会说"，然后结束本轮。
 - 查后台任务进度：read_file ~/.hermes/state/dsh-jobs/<job>.json；取消：写一个同名 .cancel 文件。
+- 读某个 dsh 会话（含你手动跑的）：dsh_sessions 找 id → dsh_read 速读 → dsh_detail 看某一轮。
 - 收到以「[dsh 后台]」开头的消息，就是后台任务的结果，接着验收即可，不要重复派活。"""
 
 
@@ -509,6 +513,14 @@ def _wire_jobs(ctx: Any) -> None:
 
 
 def register(ctx: Any) -> None:
+    for tool in transcript.TOOLS:
+        ctx.register_tool(
+            name=tool["name"],
+            toolset="dsh",
+            schema=tool["schema"],
+            handler=tool["handler"],
+            description=tool["description"],
+        )
     ctx.register_hook("pre_tool_call", pre_tool_call)
     ctx.register_hook("transform_tool_result", transform_tool_result)
     ctx.register_hook("post_tool_call", post_tool_call)

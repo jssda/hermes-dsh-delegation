@@ -14,6 +14,7 @@
 - [它到底做了什么](#它到底做了什么)
 - [装上以后是什么样](#装上以后是什么样)
 - [长任务：派出去就不用等](#长任务派出去就不用等)
+- [读 dsh 会话：三个只读工具](#读-dsh-会话三个只读工具)
 - [需要什么](#需要什么)
 - [安装](#安装)
 - [换一台电脑怎么复刻](#换一台电脑怎么复刻)
@@ -199,6 +200,62 @@ plugins:
 
 限制也说清楚：目前只支持 `dsh_agent`（`dsh_session` 还是同步的）；如果 dsh 侧一直不输出事件，job 文件里的进度就只有"运行中"。
 
+## 读 dsh 会话：三个只读工具
+
+dsh 每次运行都会把过程写进会话日志。Hermes 想知道"刚才那一轮到底跑了什么、哪一步失败了"，不用去翻原始 JSONL，本插件提供三个**只读**工具，按轮聚合后给出可读结果。它们不写项目记忆，也不改现有钩子的行为。
+
+| 工具 | 主要参数 | 返回 |
+|---|---|---|
+| `dsh_sessions` | `query`、`limit` | 会话列表：短 id、标题、cwd、mtime、字节数；按 mtime 倒序 |
+| `dsh_read` | `session_id`、`turns`、`tools`、`reasoning`、`injected`、`max_chars` | 按轮速读的文本：轮次、起止时间、结束原因、步数/工具数/用量、用户输入、最后一段正文、工具调用、压缩点、交付物 |
+| `dsh_detail` | `session_id`、`turn`、`step`、`reasoning`、`max_result_chars`、`max_chars`、`full` | 某一轮按时间序全量展开：用户原文、每步 reasoning/正文、完整工具参数、工具结果、usage、结束原因 |
+
+典型用法：
+
+```python
+dsh_sessions(query="shop-api")
+dsh_read(session_id="9c1f4a2e", turns="1-5")
+dsh_detail(session_id="9c1f4a2e", turn=12)
+```
+
+`session_id` 接受完整 `session-<uuid>`、裸 uuid、至少 8 位前缀或子串。匹配到多个时不会猜，返回最多 10 条候选（id/title/cwd/mtime）并提示补字符；完全找不到时提示先调 `dsh_sessions`。解析出的文件必须位于会话根之内，带 `..` 或绝对路径的输入会被拒绝。
+
+### 数据从哪来
+
+- 根目录：`$DSH_HOME` 或 `~/.dsh`，会话根是 `<root>/sessions`。
+- 布局：`sessions/<projectKey>/<encodedId>/session.v<ver>.jsonl.zstd`；压缩关掉时是 `session.v<ver>.jsonl`，两种都支持。
+- 首行是 header（没有 `data` 键）：`{"type":"session","version":4,"id":"session-<uuid>","createdAt":<ms>,"cwd":"/abs/path"}`。
+- 之后每行是 `{"type","seq","time","data"}`，可能多一个 `surfaceOp`。
+- 解压优先用 Python 的 `zstandard`（可选依赖，没装就退回 `zstd -dc`）。正在写入的会话会让 `zstd -dc` 以 1 退出，但完整行已经输出；读取端忽略退出码并丢掉最后半行。
+- 每个文件只解压到拿到 header 和标题就停，不会为了列目录把 12 MB 的会话整份读完。
+
+### 事件映射
+
+| 日志事件 | 用来做什么 |
+|---|---|
+| `session` | 首行 header：会话 id、cwd、创建时间 |
+| `session/title` | 标题；多次出现时取最后一次 |
+| `turn/start` / `turn/end` | 轮边界；`turn/end.data.reason.kind` 为 `completed` / `interrupted` / `error` / `aborted` |
+| `step/start` / `step/end` | 步数与步骤边界 |
+| `user/message` 且 `source.kind == "user"` | 真实用户输入 |
+| `agent/inbox/spliced` 的 `inserted[]` 且 `source.kind == "user"` | 轮中插话；按消息 id 与 `user/message` 去重 |
+| `assistant/message` | 正文、reasoning、usage；`data.stream` 是流式增量，直接忽略 |
+| `tool/call` | 工具名、参数（JSON 字符串）、callId |
+| `tool/result` | 结果正文、`isError`、文本里的 `exit code`/`exit status`/`EXIT=N` |
+| `request/context` | 真实 provider/model/contextWindow；取最后一次 |
+| `compaction/summary` | 上下文压缩点 |
+| `deliverables/presented` | 交付物文件清单 |
+
+默认过滤的注入噪声：`user/message` 中 `source.kind` 为 `agent-instructions`、`runtime-context`、`skill-catalog`、`time-context` 的消息，以及 `developer/message`、`request/header`、`session/title-llm-request`、`job/registered`、`job/settled`、`plugin:*`、assistant 的 `stream`。需要看这些内容时给 `dsh_read` 传 `injected=true`。
+
+### 预算和截断
+
+实测最大的会话解压后约 12.4 MB、7483 行、82 轮；单轮中位数约 40 KB，最大约 1 MB。因此两个读取工具都有字符预算：
+
+- `dsh_read` 默认 `max_chars=20000`，到预算就停在某一轮，末尾给出 `[已输出到 T<n>，还剩 k 轮：用 turns="x-y" 继续]`。
+- `dsh_detail` 默认 `max_chars=40000`，每条工具结果默认截到 `max_result_chars=2000`；`full=true` 同时关掉整段和单条结果的截断。
+- `dsh_sessions` 每个文件只读到 header 和标题，列表本身也有 `limit`。
+
 ## 需要什么
 
 | 需要 | 说明 |
@@ -220,7 +277,7 @@ hermes plugins install jssda/hermes-dsh-delegation --enable
 hermes plugins doctor hermes-dsh-delegation
 ```
 
-看到 `0 tool(s), 3 hook(s)` 就对了——它不提供新工具，只挂三个钩子。
+看到 `3 tool(s), 3 hook(s)` 就对了——三个只读会话工具，加三个钩子。
 
 以后升级：
 
@@ -342,7 +399,7 @@ hermes plugins doctor dsh      # 期望：2 tool(s), 1 hook(s)
 
 ```bash
 hermes plugins install jssda/hermes-dsh-delegation --enable
-hermes plugins doctor hermes-dsh-delegation    # 期望：0 tool(s), 3 hook(s)
+hermes plugins doctor hermes-dsh-delegation    # 期望：3 tool(s), 3 hook(s)
 ```
 
 ### 最后：验一遍闭环

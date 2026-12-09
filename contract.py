@@ -6,9 +6,9 @@ Three markers, all plain text inside the task string / final answer:
     【验收】      the command(s) that decide whether the work is done
     【收工回执】 … 【/收工回执】   structured result the agent must return
 
-Sections live in the task text rather than in tool arguments because this plugin
-deliberately registers no tools: it can only inspect and rewrite the arguments
-of the dsh plugin's own tools.
+Sections live in the task text rather than in tool arguments because the guard
+layer can only inspect and rewrite the arguments of the dsh plugin's own tools,
+not add fields to their schema.
 """
 
 from __future__ import annotations
