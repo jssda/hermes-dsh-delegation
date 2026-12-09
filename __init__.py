@@ -31,7 +31,7 @@ import time
 from typing import Any
 
 try:  # loaded as a package by Hermes (submodule_search_locations=[plugin_dir])
-    from . import audit, bank, contract, jobs, transcript
+    from . import audit, bank, contract, jobs, transcript, workspaces
     from .bank import Resolution
 except ImportError:  # imported as a top-level module: tests, ad-hoc probes
     import audit  # type: ignore[no-redef]
@@ -39,6 +39,7 @@ except ImportError:  # imported as a top-level module: tests, ad-hoc probes
     import contract  # type: ignore[no-redef]
     import jobs  # type: ignore[no-redef]
     import transcript  # type: ignore[no-redef]
+    import workspaces  # type: ignore[no-redef]
     from bank import Resolution  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
@@ -266,6 +267,10 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
     if problems:
         return _block(_fmt_missing(res, problems))
 
+    decision = workspaces.check(tool_name, args)
+    if decision:
+        return decision
+
     # Everything present: make sure the receipt request rides along exactly once.
     changed = False
     new_args = dict(args)
@@ -451,6 +456,7 @@ def post_tool_call(tool_name: str, args: dict | None = None, result: Any = None,
         fanout = None
         text_chars = len(text)
     tasks = _tasks_of(args)
+    workspace_fields = workspaces.audit_fields(tool_name, args)
     audit.write(
         {
             "tool": tool_name,
@@ -476,6 +482,7 @@ def post_tool_call(tool_name: str, args: dict | None = None, result: Any = None,
             "generalizable_env_unlabeled": len(contract.missing_env_annotation(reusable)),
             "session_id": session_id,
             "text_chars": text_chars,
+            **workspace_fields,
         }
     )
 
