@@ -56,11 +56,10 @@ DEGRADED_NOTICE = (
 )
 
 SYSTEM_PROMPT = """## dsh 调度
-- 用户更愿意把开发任务交给 dsh 执行，而不是自己动手写代码。
+- 缺省异步：dsh_agent 和 dsh_session 的任务调用都不占本轮，立刻返回 job 号，完成后以「[dsh 后台]」消息注入。拿到 job 号就结束本轮——不要 sleep、不要轮询、不要读 job 文件等结果；确实要同步等结果时在 task 里写 [同步]。
+- 每次派活先建一棵隔离工作树，再用它当 cwd：`python3 scripts/delegate.py new --repo <repo> --task <slug>`。主检出只读（task 以 [只读] 开头才放行），一棵树同时只能有一个活着的任务；收工后先 merge 再 drop。
 - cwd 决定记忆库。任务落在项目目录（有独立 bank）时：必须显式传绝对 cwd，任务里写【派活说明】和【验收】，结束时交【收工回执】。
-- 其他目录不限制；工具按能力选（要取消/审批/进度用 dsh_session，一次过用 dsh_agent）。
-- 长任务（估计超过 8 分钟）：task 开头加 [后台]，插件会立刻返回 job 号并在结束时把结果送回来。派出去后不要 sleep、不要轮询、不要反复查，直接告诉用户"已在后台跑，完成会说"，然后结束本轮。
-- 查后台任务进度：read_file ~/.hermes/state/dsh-jobs/<job>.json；取消：写一个同名 .cancel 文件。
+- 其他目录不限制；要取消、审批、看历史用 dsh_session（cancel/events/list）。
 - 读某个 dsh 会话（含你手动跑的）：dsh_sessions 找 id → dsh_read 速读 → dsh_detail 看某一轮。
 - 收到以「[dsh 后台]」开头的消息，就是后台任务的结果，接着验收即可，不要重复派活。"""
 

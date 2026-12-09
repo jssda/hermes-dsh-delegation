@@ -365,23 +365,70 @@ def _fallback_headless(job: dict, reason: str) -> None:
     _run_headless(job)
 
 
-def _run_acp(job: dict) -> None:
-    """Run ``dsh_session`` through the in-process ACP handler on this worker thread."""
-    _begin(job)
+def _call_acp(args: dict) -> tuple[object, Exception | None]:
+    """Call the host ``dsh_session`` handler once; any failure comes back as an exception."""
     try:
         import model_tools  # type: ignore
     except Exception as exc:  # noqa: BLE001 - host package always optional here
-        _fallback_headless(job, f"import model_tools 失败：{exc}")
-        return
-    args = job.get("args")
-    if not isinstance(args, dict):
-        args = {"action": "prompt", "task": str(job.get("task") or "")}
+        return None, exc
     try:
         raw = model_tools.handle_function_call(
             "dsh_session", dict(args), skip_pre_tool_call_hook=True
         )
     except Exception as exc:  # noqa: BLE001 - never let one failed call kill the job
-        _fallback_headless(job, f"handle_function_call 抛错：{exc}")
+        return None, exc
+    return raw, None
+
+
+def _run_acp(job: dict) -> None:
+    """Run ``dsh_session`` through the in-process ACP handler on this worker thread.
+
+    The handler blocks until the session answers, so the call runs on a nested
+    thread that this one supervises: a cancel file or the job deadline ends the
+    *wait* immediately (the abandoned call finishes in the background and its
+    answer is dropped), which keeps the progress file and the injected notice
+    honest even when dsh itself is slow.
+    """
+    _begin(job)
+    args = job.get("args")
+    if not isinstance(args, dict):
+        args = {"action": "prompt", "task": str(job.get("task") or "")}
+
+    slot: dict = {}
+    caller = threading.Thread(
+        target=lambda: slot.update(zip(("raw", "error"), _call_acp(args))),
+        name=f"dsh-acp-{job['id']}",
+        daemon=True,
+    )
+    caller.start()
+
+    try:
+        timeout_s = float(job.get("timeout_s") or DEFAULT_TIMEOUT_S)
+    except (TypeError, ValueError):
+        timeout_s = float(DEFAULT_TIMEOUT_S)
+    deadline = job["started_at"] + timeout_s
+
+    while caller.is_alive():
+        caller.join(0.5)
+        job["elapsed_s"] = round(time.time() - job["started_at"], 1)
+        stopped = None
+        if _cancelled(job["id"]):
+            stopped = ("cancelled", "取消文件出现；被放弃的 ACP 调用仍在后台收尾，结果丢弃")
+        elif time.time() >= deadline:
+            stopped = ("timeout", f"超过 {int(timeout_s)}s；被放弃的 ACP 调用仍在后台收尾，结果丢弃")
+        if stopped:
+            job["status"], job["error"], job["ended_at"] = stopped[0], stopped[1], time.time()
+            job["duration_s"] = round(job["ended_at"] - job["started_at"], 1)
+            _write(job)
+            _finish(job, "")
+            return
+
+    error, raw = slot.get("error"), slot.get("raw")
+    if error is not None:
+        if isinstance(error, ImportError):
+            _fallback_headless(job, f"import model_tools 失败：{error}")
+        else:
+            _fallback_headless(job, f"handle_function_call 抛错：{error}")
         return
 
     payload = _payload_of(raw)

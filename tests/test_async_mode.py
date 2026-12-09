@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -325,6 +326,30 @@ class AsyncFixture(unittest.TestCase):
         self.assertEqual(job["session_id"], "s-acp")
         self.assertEqual(self.delivered[0][0].count("[dsh 后台]"), 1)
         self.assertEqual(self.latest_audit()["transport"], "acp")
+
+    def test_acp_job_honours_cancel_file(self) -> None:
+        module = types.ModuleType("model_tools")
+        gate = threading.Event()
+
+        def handle_function_call(*args, **kwargs):
+            gate.wait(5)  # a long-running dsh session
+            return json.dumps({"ok": True, "text": "late", "session_id": "s-late", "turns": 1})
+
+        module.handle_function_call = handle_function_call  # type: ignore[attr-defined]
+        sys.modules["model_tools"] = module
+        job = jobs.submit(task="t", cwd=str(self.repo), bank_name="b", session_key="k",
+                          start=False, transport="acp", tool="dsh_session",
+                          args={"action": "prompt", "task": "t"}, offload_reason="default_async")
+        worker = threading.Thread(target=jobs.run_job, args=(job,), daemon=True)
+        worker.start()
+        limit = time.time() + 5
+        while job.get("status") != "running" and time.time() < limit:
+            time.sleep(0.02)
+        (self.job_dir / f"{job['id']}.cancel").write_text("x", encoding="utf-8")
+        worker.join(5)
+        gate.set()
+        self.assertEqual(job["status"], "cancelled")
+        self.assertIn("取消", job.get("error") or "")
 
     def test_acp_failure_falls_back_to_headless(self) -> None:
         module = types.ModuleType("model_tools")

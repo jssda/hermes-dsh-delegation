@@ -158,38 +158,37 @@ Hindsight 里那些"柜子"叫 **bank**。Hermes 自己有一个公用柜子（�
 
 除此之外，每次调用都会在 `~/.hermes/state/dsh-calls/` 留一条记录（用了哪个目录、落到哪个柜子、有没有交交接单），可以用仓库里的 `scripts/report.py` 统计。它只做判定和提示，从不替你往别人的柜子里写东西。
 
-## 长任务：派出去就不用等
+## 默认异步：派出去就不用等
 
-dsh 的工具调用是**同步**的：调一次，这一轮就等在返回值上，最长半小时。干等是最难受的体验，所以本插件加了一条后台通道。
-
-在任务的**开头**加一个 `[后台]`：
+dsh 的工具调用本身是**同步**的：调一次，这一轮就等在返回值上，最长半小时。干等是最难受的体验，所以 0.6 起**所有任务调用默认都走后台**——不用再加任何前缀：
 
 ```python
-dsh_agent(task="[后台] 把整个模块改成异步
+dsh_agent(task="把整个模块改成异步
 【派活说明】…
-【验收】pytest -q", cwd="/home/dev/project/shop-api")
+【验收】pytest -q", cwd="/home/dev/project/shop-api/.agent/worktrees/hermes-dsh-async-1a2b")
 ```
 
-这一次调用不会被真的执行，而是立刻返回一个任务号（下面这是实测输出）：
+这一次调用不会被真的执行，而是立刻返回一个任务号（下面是实测输出）：
 
 ```
 [dsh 后台] 已派出 ab0d10（后台执行，不占用本轮）
-  cwd=/home/dev/project/shop-api → bank=coding-agent::shop-api
+  cwd=…/.agent/worktrees/hermes-dsh-async-1a2b → bank=coding-agent::shop-api
   预计上限 600 秒；进度文件：~/.hermes/state/dsh-jobs/ab0d10.json
   取消：写一个同名文件 ~/.hermes/state/dsh-jobs/ab0d10.cancel
 ```
 
-于是这一轮**立刻结束**，你可以继续聊别的。任务跑完后，结果会以 `[dsh 后台] …` 开头的消息自动送回来，Hermes 接着验收。
-
-三条配套：
+于是这一轮**立刻结束**，你可以继续聊别的。任务跑完后结果会以 `[dsh 后台] …` 开头的消息自动注入回来，Hermes 接着验收。
 
 | 想干什么 | 怎么做 |
 |---|---|
-| 看进度 | 直接读 `~/.hermes/state/dsh-jobs/<job>.json`：状态、第几轮、最近一次工具调用、已用时长都在里面 |
-| 取消 | 往同目录写一个 `<job>.cancel` 文件，后台进程看到就停 |
-| 重启后没收到结果 | 插件启动时会重扫 job 目录，把"已完成但没送到"的补投一次 |
+| 同步等结果 | task 里写 `[同步]`（唯一的 opt-out，插件会把它从正文里剥掉） |
+| 看进度 | 读 `~/.hermes/state/dsh-jobs/<job>.json`；但 job 刚开始 60 秒内模型被禁止去读它——"派完就等"正是这条硬闸要挡的事 |
+| 取消 | 往同目录写一个 `<job>.cancel` 文件 |
+| 重启后没收到结果 | 插件启动时重扫 job 目录，把"已完成但没送到"的补投一次 |
 
-**要用这条通道，配置里必须有一行**，否则任务照跑、结果只留在 job 文件里，不会自动送到你面前：
+`dsh_agent` 走 `dsh --profile headless`；`dsh_session` 的 `prompt`/`fanout`/带 task 的 `resume` 走进程内 ACP handler，同样在后台线程里跑，取消文件和超时都会立即生效（被放弃的那次调用在后台收尾，结果丢弃）。
+
+**要用这条通道，配置里必须有一行**，否则不会 offload：任务降级为同步执行，并在结果前面附一行告警：
 
 ```yaml
 plugins:
@@ -198,7 +197,28 @@ plugins:
       allow_gateway_injection: true
 ```
 
-限制也说清楚：目前只支持 `dsh_agent`（`dsh_session` 还是同步的）；如果 dsh 侧一直不输出事件，job 文件里的进度就只有"运行中"。
+## 并发：一棵树一个任务
+
+插件不建树、不删树、不合并——它只做**断言**。建树/合并交给 `scripts/delegate.py`（运维脚本，不注册成插件工具）：
+
+```bash
+python3 scripts/delegate.py new  --repo ~/project/shop-api --task async-refactor
+# → .agent/worktrees/hermes-dsh-async-refactor-9f3c  branch hermes-dsh/async-refactor-9f3c
+python3 scripts/delegate.py list --repo ~/project/shop-api
+python3 scripts/delegate.py merge --repo ~/project/shop-api --name hermes-dsh-async-refactor-9f3c
+python3 scripts/delegate.py drop --repo ~/project/shop-api --name hermes-dsh-async-refactor-9f3c
+```
+
+`pre_tool_call` 里三条硬断言，命中就 block：
+
+1. **必须在受管工作树里**：cwd 的 git toplevel 要在 `<repo>/.agent/worktrees/` 下，否则给出该建树命令。
+2. **一树一主**：这棵树已有另一个 live owner（已知 dsh 会话或 running 的 job）时拒绝。
+3. **主检出只读**：cwd 就是主检出的，只有 task 以 `[只读]` 开头才放行。
+
+于是"两个会话改同一份文件"从并发问题变成编排问题：要并行就开两棵树，忘了开会直接被拦下，而不是悄悄互相覆盖。审计里每次调用都带 `worktree / branch / base_oid / workspace / workspace_owner / workspace_block`。
+
+**代价说清楚**：worktree 共享 `.git` 的 `refs`/`objects`，所以树里不要跑 `git gc`/`fetch`/`branch -D`，这些留在主检出做；前端项目每棵树要各自装依赖。
+
 
 ## 读 dsh 会话：三个只读工具
 

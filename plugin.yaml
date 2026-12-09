@@ -1,6 +1,6 @@
 name: hermes-dsh-delegation
-version: 0.5.0
-description: "Guards project-memory boundaries when Hermes delegates work to DeepSeek Harness (dsh): the bank a dsh run writes into follows its cwd, so this plugin requires an explicit cwd plus a context brief and acceptance command whenever a call would land in a project bank, and demands a structured receipt back. It also provides three read-only tools that list dsh sessions and aggregate their session.v4 transcripts by turn (dsh_sessions, dsh_read, dsh_detail)."
+version: 0.6.0
+description: "Guards project-memory and workspace boundaries when Hermes delegates work to DeepSeek Harness (dsh): every task call runs in the background by default and injects its answer back, delegation must target a managed git worktree (one live owner per tree, main checkout read-only), and a call that would land in a project bank must carry an explicit cwd plus a context brief and acceptance command and return a structured receipt. It also provides three read-only tools that list dsh sessions and aggregate their session.v4 transcripts by turn (dsh_sessions, dsh_read, dsh_detail)."
 author: jssda
 kind: standalone
 platforms:
