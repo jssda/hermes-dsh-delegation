@@ -302,6 +302,9 @@ class AsyncFixture(unittest.TestCase):
         self.assertEqual(record["transport"], "headless")
         self.assertEqual(record["offload_reason"], "default_async")
         self.assertFalse(record["poll_blocked"])
+        self.assertEqual(record["worktree"], os.path.realpath(str(self.repo)))
+        self.assertTrue(record["branch"])
+        self.assertEqual(record["workspace"], record["worktree"])
 
     def test_acp_runner_calls_handle_function_call(self) -> None:
         calls: list[tuple] = []

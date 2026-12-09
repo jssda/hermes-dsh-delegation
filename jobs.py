@@ -488,6 +488,12 @@ def _finish(job: dict, final_text: str) -> None:
             "offload_reason": job.get("offload_reason"),
             "transport": job.get("transport") or "headless",
             "poll_blocked": False,
+            "worktree": job.get("worktree"),
+            "branch": job.get("branch"),
+            "base_oid": job.get("base_oid"),
+            "workspace": job.get("worktree"),
+            "workspace_owner": None,
+            "workspace_block": False,
         })
     except Exception:  # noqa: BLE001 - audit failures never break the run
         logger.warning("dsh-delegation: async audit failed for %s", job["id"], exc_info=True)
