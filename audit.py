@@ -27,10 +27,14 @@ def state_dir() -> Path:
 def write(record: dict) -> Path | None:
     """Append one JSON record. Failures are swallowed — auditing must not break a turn."""
     try:
+        record = dict(record)
         # 工作树字段由 workspaces.audit_fields() 提供; 其他来源 (如后台任务)
         # 没有这些信息时也保持字段齐全, 便于审计时统一查询.
         for key in ("worktree", "branch", "base_oid", "workspace", "workspace_owner", "workspace_block"):
             record.setdefault(key, None)
+        record.setdefault("offload_reason", None)
+        record.setdefault("transport", None)
+        record.setdefault("poll_blocked", False)
         directory = state_dir()
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
         tool = str(record.get("tool") or "dsh").replace("/", "-")

@@ -251,13 +251,18 @@ class OddResults(Fixture):
 
     def test_failed_run_owes_no_receipt(self) -> None:
         raw = json.dumps({"ok": False, "error": "boom", "text": "", "turns": 0})
-        self.assertIsNone(plugin.transform_tool_result("dsh_agent",
-                                                      {"task": "x", "cwd": str(self.repo)}, raw))
+        out = plugin.transform_tool_result("dsh_agent",
+                                           {"task": "x", "cwd": str(self.repo)}, raw)
+        self.assertTrue(out.startswith(plugin.DEGRADED_NOTICE))
+        self.assertIn("boom", out)
+        self.assertNotIn("[contract]", out)
 
     def test_timed_out_run_owes_no_receipt(self) -> None:
         raw = json.dumps({"ok": True, "timed_out": True, "text": "", "turns": 0})
-        self.assertIsNone(plugin.transform_tool_result("dsh_agent",
-                                                      {"task": "x", "cwd": str(self.repo)}, raw))
+        out = plugin.transform_tool_result("dsh_agent",
+                                           {"task": "x", "cwd": str(self.repo)}, raw)
+        self.assertTrue(out.startswith(plugin.DEGRADED_NOTICE))
+        self.assertNotIn("[contract]", out)
 
     def test_plain_text_result(self) -> None:
         out = plugin.transform_tool_result("dsh_agent", {"task": "x", "cwd": str(self.repo)}, "plain answer")

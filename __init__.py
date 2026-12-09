@@ -28,14 +28,16 @@ import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 try:  # loaded as a package by Hermes (submodule_search_locations=[plugin_dir])
-    from . import audit, bank, contract, jobs, transcript, workspaces
+    from . import audit, bank, config, contract, jobs, transcript, workspaces
     from .bank import Resolution
 except ImportError:  # imported as a top-level module: tests, ad-hoc probes
     import audit  # type: ignore[no-redef]
     import bank  # type: ignore[no-redef]
+    import config  # type: ignore[no-redef]
     import contract  # type: ignore[no-redef]
     import jobs  # type: ignore[no-redef]
     import transcript  # type: ignore[no-redef]
@@ -46,6 +48,12 @@ logger = logging.getLogger(__name__)
 
 DSH_TOOLS = ("dsh_agent", "dsh_session")
 SESSION_TASK_ACTIONS = {"prompt", "fanout", "resume"}
+POLL_TOOLS = {"read_file", "search_files"}
+POLL_LIMIT_S = 60.0
+DEGRADED_NOTICE = (
+    "[dsh-delegation] 允许注入未开启（plugins.entries.hermes-dsh-delegation.allow_gateway_injection），"
+    "后台结果无法送回，本次已降级为同步"
+)
 
 SYSTEM_PROMPT = """## dsh 调度
 - 用户更愿意把开发任务交给 dsh 执行，而不是自己动手写代码。
@@ -95,6 +103,86 @@ def _is_task_call(tool: str, args: dict) -> bool:
         return True
     # `resume` only reattaches a session; a task is optional there
     return action == "resume" and bool(_tasks_of(args))
+
+
+def _sync_requested(args: dict) -> bool:
+    return any(jobs.has_sync_marker(task) for task in _tasks_of(args))
+
+
+def _would_offload(tool: str, args: dict) -> bool:
+    return _is_task_call(tool, args) and bool(_tasks_of(args)) and not _sync_requested(args)
+
+
+def _offload_reason(tool: str, args: dict) -> str:
+    if not _is_task_call(tool, args) or not _tasks_of(args):
+        return "not_task_call"
+    if _sync_requested(args):
+        return "sync_marker"
+    if not config.injection_enabled():
+        return "injection_disabled"
+    return "default_async"
+
+
+def _base_result(result: Any) -> str:
+    return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+
+
+def _poll_path(args: dict) -> Path | None:
+    """The job file a read_file/search_files call points at, if any."""
+    try:
+        root = jobs.jobs_dir().expanduser().resolve()
+    except OSError:
+        return None
+    for value in args.values():
+        if not isinstance(value, str) or not value.strip().endswith(".json"):
+            continue
+        try:
+            path = Path(value).expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if path.parent == root:
+            return path
+    return None
+
+
+def _poll_gate(tool_name: str, args: dict) -> str | None:
+    """Stop a turn from polling a still-fresh running job; terminal is never gated."""
+    if tool_name not in POLL_TOOLS:
+        return None
+    path = _poll_path(args)
+    if path is None:
+        return None
+    try:
+        job = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if job.get("status") != "running":
+        return None
+    try:
+        started = float(job.get("started_at") or job.get("created_at") or 0)
+    except (TypeError, ValueError):
+        started = 0
+    if started:
+        elapsed = max(0.0, time.time() - started)
+    else:
+        try:
+            elapsed = max(0.0, float(job.get("elapsed_s") or 0))
+        except (TypeError, ValueError):
+            elapsed = 0.0
+    if elapsed >= POLL_LIMIT_S:
+        return None
+    job_id = str(job.get("id") or path.stem)
+    message = f"[dsh 后台] {job_id} 还在跑（已 {int(elapsed)}s）。结束本轮，完成会注入。"
+    try:
+        audit.write({
+            "tool": tool_name, "action": None, "status": "blocked", "ok": False,
+            "cwd": str(path.parent), "offload_reason": None, "transport": None,
+            "poll_blocked": True, "job_id": job_id, "job_status": "running",
+            "elapsed_s": round(elapsed, 1),
+        })
+    except Exception:  # noqa: BLE001 - auditing must not break the gate
+        logger.warning("dsh-delegation: poll-block audit failed", exc_info=True)
+    return message
 
 
 def _block(message: str) -> dict:
@@ -199,25 +287,38 @@ def _timeout_of(args: dict) -> float:
     return max(60.0, min(1800.0, value))
 
 
-def _offload(args: dict, cwd: str, res: Resolution) -> str:
+def _offload(tool: str, args: dict, cwd: str, res: Resolution) -> str:
+    tasks = _tasks_of(args)
     job = jobs.submit(
-        task=jobs.strip_marker(str(args.get("task") or "")),
+        task="\n\n".join(tasks),
+        args=args,
+        tool=tool,
+        transport="acp" if tool == "dsh_session" else "headless",
         cwd=cwd,
         bank_name=str(res.bank or ""),
         session_key=_session_key(),
         timeout_s=_timeout_of(args),
-        has_brief=True,
+        has_brief=all(not contract.missing_prompt_sections(t) for t in tasks) if tasks else None,
+        offload_reason="default_async",
     )
-    logger.info("dsh-delegation: offloaded %s (bank=%s cwd=%s)", job["id"], job["bank"], cwd)
+    logger.info(
+        "dsh-delegation: offloaded %s (%s, bank=%s cwd=%s)",
+        job["id"], job["transport"], job["bank"], cwd,
+    )
     return jobs.notice(job)
 
 
 def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | None:
-    """Block or rewrite a dsh call that would write into a project bank.
+    """Block or rewrite a dsh call, and stop the turn from polling a fresh job.
 
-    A `dsh_agent` call whose task starts with [后台] is not run in the turn at
-    all: it becomes a background job whose answer is injected later.
+    Every task call is offloaded by default; ``[同步]`` opts one call back into the
+    turn. Offloading is only safe when the host may inject the answer back, so the
+    disabled switch degrades the same calls to the old synchronous path.
     """
+    if isinstance(args, dict):
+        poll = _poll_gate(tool_name, args)
+        if poll:
+            return _block(poll)
     if tool_name not in DSH_TOOLS or not isinstance(args, dict):
         return None
     if tool_name == "dsh_session" and _action(args) not in (SESSION_TASK_ACTIONS | {"start"}):
@@ -225,11 +326,38 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
     if tool_name == "dsh_session" and _action(args) == "resume" and not _tasks_of(args):
         return None  # reattaching a session creates nothing
 
-    offload = tool_name == "dsh_agent" and jobs.has_marker(args.get("task"))
+    would_offload = _would_offload(tool_name, args)
+    offload = would_offload and config.injection_enabled()
+    degraded = would_offload and not offload
     effective_cwd, explicit, _known = _resolve_target(tool_name, args)
     needed, res = bank.guard_needed(effective_cwd)
+
+    # Strip opt-in/opt-out markers before anything else is derived from the task.
+    changed = False
+    new_args = dict(args)
+    if isinstance(new_args.get("task"), str):
+        text = jobs.strip_marks(new_args["task"])
+        if text != new_args["task"]:
+            new_args["task"], changed = text, True
+    items = new_args.get("tasks")
+    if isinstance(items, list):
+        rewritten = []
+        for item in items:
+            if isinstance(item, str):
+                text = jobs.strip_marks(item)
+                rewritten.append(text)
+                changed = changed or text != item
+            elif isinstance(item, dict) and isinstance(item.get("task"), str):
+                text = jobs.strip_marks(item["task"])
+                rewritten.append({**item, "task": text})
+                changed = changed or text != item["task"]
+            else:
+                rewritten.append(item)
+        if changed:
+            new_args["tasks"] = rewritten
+
     if not needed and not offload:
-        return None
+        return {"action": "modify", "args": new_args} if changed else None
 
     problems: list[str] = []
     if needed:
@@ -246,7 +374,7 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
     if needed and tasks and args.get("session_id") and all(contract.is_receipt_only(t) for t in tasks):
         # continuing an existing session only to collect the receipt: no new work,
         # no new bank binding, so the brief/acceptance gate must not fire here.
-        return None
+        return {"action": "modify", "args": new_args} if changed else None
     if needed and _is_task_call(tool_name, args):
         if not tasks:
             problems.append("没有 task")
@@ -265,15 +393,16 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
                     )
 
     if problems:
-        return _block(_fmt_missing(res, problems))
+        message = _fmt_missing(res, problems)
+        if degraded:
+            message = DEGRADED_NOTICE + "\n" + message
+        return _block(message)
 
-    decision = workspaces.check(tool_name, args)
+    decision = workspaces.check(tool_name, args, _session_record(args.get("session_id")))
     if decision:
         return decision
 
     # Everything present: make sure the receipt request rides along exactly once.
-    changed = False
-    new_args = dict(args)
     if isinstance(new_args.get("task"), str):
         text, did = contract.append_receipt_request(new_args["task"])
         if did:
@@ -295,7 +424,7 @@ def pre_tool_call(tool_name: str, args: dict | None = None, **_: Any) -> dict | 
         if changed:
             new_args["tasks"] = rewritten
     if offload:
-        return _block(_offload(new_args, effective_cwd, res))
+        return _block(_offload(tool_name, new_args, effective_cwd, res))
     if changed:
         logger.info("dsh-delegation: appended receipt request (bank=%s cwd=%s)", res.bank, res.cwd)
         return {"action": "modify", "args": new_args}
@@ -362,20 +491,24 @@ def transform_tool_result(tool_name: str, args: dict | None = None, result: Any 
         return None
     if not _is_task_call(tool_name, args):
         return None  # start/list/events/... carry no answer and owe no receipt
+    degraded = _would_offload(tool_name, args) and not config.injection_enabled()
+    prefix = DEGRADED_NOTICE + "\n" if degraded else ""
     payload, text, session_id = _result_text(result)
     if jobs.looks_like_job_notice(text):
         return None  # offloaded: the real answer arrives later as an injected message
     if payload.get("timed_out") or payload.get("ok") is False:
-        return None  # the run failed or was cut short: nothing was delivered to receipt
+        return prefix + _base_result(result) if degraded else None
     needed, _res = bank.guard_needed(_resolve_target(tool_name, args)[0])
     items = _fanout_items(payload)
     if items:
-        return _append_note(result, _fanout_note(items)) if needed else None
+        if needed:
+            return prefix + _append_note(result, _fanout_note(items))
+        return prefix + _base_result(result) if degraded else None
     ok = bool(payload.get("ok", True))
     turns = payload.get("turns")
     empty_run = ok and not str(text or "").strip() and not turns
     if not needed and not empty_run:
-        return None  # not a project-scoped run: no contract was attached, nothing is owed
+        return prefix + _base_result(result) if degraded else None
 
     receipt = contract.parse_receipt(text)
     if empty_run:
@@ -403,14 +536,16 @@ def transform_tool_result(tool_name: str, args: dict | None = None, result: Any 
                     "写进通用记忆时必须补上，否则会在别的上下文里被误用：" + "；".join(i[:80] for i in unlabeled)
                 )
 
-    base = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-    return base + note
+    return prefix + _base_result(result) + note
 
 
 def _strip_contract_note(result: Any) -> Any:
-    """post_tool_call sees the text after transform_tool_result appended our verdict."""
+    """post_tool_call sees the text after transform_tool_result prepended/appended notes."""
     if isinstance(result, str):
-        return result.split("\n[contract]")[0]
+        text = result
+        if text.startswith(DEGRADED_NOTICE):
+            text = text[len(DEGRADED_NOTICE):].lstrip("\n")
+        return text.split("\n[contract]")[0]
     return result
 
 
@@ -418,7 +553,7 @@ def post_tool_call(tool_name: str, args: dict | None = None, result: Any = None,
     """One JSON record per call: enough to audit bank routing and receipt coverage."""
     if tool_name not in DSH_TOOLS or not isinstance(args, dict):
         return
-    if tool_name == "dsh_agent" and jobs.has_marker(args.get("task")):
+    if _would_offload(tool_name, args) and config.injection_enabled():
         return  # offloaded: jobs.py writes the record when the run ends
     effective_cwd, explicit, known_session = _resolve_target(tool_name, args)
     needed, res = bank.guard_needed(effective_cwd)
@@ -456,7 +591,7 @@ def post_tool_call(tool_name: str, args: dict | None = None, result: Any = None,
         fanout = None
         text_chars = len(text)
     tasks = _tasks_of(args)
-    workspace_fields = workspaces.audit_fields(tool_name, args)
+    workspace_fields = workspaces.audit_fields(tool_name, args, _session_record(args.get("session_id")))
     audit.write(
         {
             "tool": tool_name,
@@ -483,6 +618,9 @@ def post_tool_call(tool_name: str, args: dict | None = None, result: Any = None,
             "session_id": session_id,
             "text_chars": text_chars,
             **workspace_fields,
+            "offload_reason": _offload_reason(tool_name, args),
+            "transport": None,
+            "poll_blocked": False,
         }
     )
 

@@ -129,11 +129,16 @@ def _in_scope(tool: str, args: dict) -> bool:
     return action == "resume" and bool(_tasks_of(args))
 
 
-def _effective_cwd(tool: str, args: dict) -> str:
-    """与 dsh 一致: 已知会话沿用它的 cwd, 否则用参数里的 cwd 或进程目录."""
+def _effective_cwd(tool: str, args: dict, record: dict | None = None) -> str:
+    """与 dsh 一致: 已知会话沿用它的 cwd, 否则用参数里的 cwd 或进程目录.
+
+    ``record`` 由调用方 (__init__) 从自己的会话台账里取, 免得这里反查模块实例;
+    本模块独立导入时 (单测、临时探针) 才回退到按名字查.
+    """
     if tool == "dsh_session":
         session_id = str(args.get("session_id") or "")
-        record = _sessions().get(session_id)
+        if record is None and session_id:
+            record = _sessions().get(session_id)
         if isinstance(record, dict) and record.get("cwd"):
             return str(record["cwd"])
     raw = args.get("cwd")
@@ -353,12 +358,12 @@ def _empty_fields() -> dict:
     return {key: None for key in _AUDIT_KEYS}
 
 
-def _analyze(tool: str, args: dict) -> tuple[dict, dict | None]:
+def _analyze(tool: str, args: dict, record: dict | None = None) -> tuple[dict, dict | None]:
     fields = _empty_fields()
     if tool not in DSH_TOOLS or not isinstance(args, dict):
         return fields, None
 
-    cwd = _effective_cwd(tool, args)
+    cwd = _effective_cwd(tool, args, record)
     toplevel = _toplevel(cwd)
     if not toplevel:
         return fields, None
@@ -398,20 +403,20 @@ def _analyze(tool: str, args: dict) -> tuple[dict, dict | None]:
     return fields, None
 
 
-def check(tool_name: str, args: dict | None = None) -> dict | None:
+def check(tool_name: str, args: dict | None = None, record: dict | None = None) -> dict | None:
     """命中隔离断言时返回 block dict; 其余情况返回 None."""
     try:
-        _fields, block = _analyze(tool_name, args if isinstance(args, dict) else {})
+        _fields, block = _analyze(tool_name, args if isinstance(args, dict) else {}, record)
         return block
     except Exception:  # noqa: BLE001 - 断言自身不能拦住调用
         logger.warning("dsh-delegation: workspace guard failed", exc_info=True)
         return None
 
 
-def audit_fields(tool_name: str, args: dict | None = None) -> dict:
+def audit_fields(tool_name: str, args: dict | None = None, record: dict | None = None) -> dict:
     """供 post_tool_call 记账: 六个工作树字段, 失败时全为 None."""
     try:
-        fields, block = _analyze(tool_name, args if isinstance(args, dict) else {})
+        fields, block = _analyze(tool_name, args if isinstance(args, dict) else {}, record)
         fields["workspace_block"] = block is not None
         return fields
     except Exception:  # noqa: BLE001

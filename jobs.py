@@ -1,10 +1,11 @@
 """Background dsh runs: dispatch now, answer later.
 
-A project-bound ``dsh_agent`` call whose task starts with ``[后台]`` is not run
-inside the turn. The plugin spawns ``dsh --profile headless --json`` itself,
-keeps a job record under ``<state>/dsh-jobs/<id>.json``, and injects the finished
-answer back into the same session. The model therefore reports and ends the turn
-instead of blocking on a tool call, and the answer arrives as a new message.
+A task call is no longer run inside the turn by default. ``dsh_agent`` spawns
+``dsh --profile headless --json`` itself; ``dsh_session`` runs the ACP handler on
+a worker thread. Either way the job record lives under
+``<state>/dsh-jobs/<id>.json`` and the finished answer is injected back into the
+same session. The model therefore reports and ends the turn instead of blocking
+on a tool call, and the answer arrives as a new message.
 
 The job file is also the progress channel: anything that can read a file (the
 model, the user, a shell) sees status, elapsed time, turn count and the last tool
@@ -37,10 +38,12 @@ logger = logging.getLogger(__name__)
 
 MARKER = "[后台]"
 ALT_MARKER = "[bg]"
+SYNC_MARKER = "[同步]"
 NOTICE_PREFIX = "[dsh 后台]"
 DEFAULT_TIMEOUT_S = 1500
 MAX_TEXT_CHARS = 20000
 FINISHED = {"done", "failed", "timeout", "cancelled"}
+TRANSPORTS = {"headless", "acp"}
 
 # Set by configure(); delivery needs the host context captured at hook time.
 _deliver: Callable[[str, str], bool] | None = None
@@ -88,6 +91,24 @@ def strip_marker(task: str) -> str:
     for marker in (MARKER, ALT_MARKER):
         if text.lower().startswith(marker):
             return text[len(marker):].lstrip()
+    return text
+
+
+def has_sync_marker(task: Any) -> bool:
+    return isinstance(task, str) and SYNC_MARKER in task
+
+
+def strip_sync_marker(task: str) -> str:
+    if not has_sync_marker(task):
+        return task
+    return task.replace(SYNC_MARKER, "").strip()
+
+
+def strip_marks(task: str) -> str:
+    """Remove both the old opt-in marker and the new opt-out marker."""
+    text = task
+    for _ in range(2):
+        text = strip_sync_marker(strip_marker(text))
     return text
 
 
@@ -145,6 +166,31 @@ def child_env(binary: str | None = None) -> dict[str, str]:
     return env
 
 
+# ── job provenance ───────────────────────────────────────────────────────────
+
+def _git_value(cwd: str, *args: str) -> str:
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            ["git", *args],
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except Exception:  # noqa: BLE001 - provenance is best effort
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _provenance(cwd: str) -> dict:
+    return {
+        "worktree": _git_value(cwd, "rev-parse", "--show-toplevel"),
+        "branch": _git_value(cwd, "rev-parse", "--abbrev-ref", "HEAD"),
+        "base_oid": _git_value(cwd, "merge-base", "main", "HEAD"),
+    }
+
+
 # ── running one job ──────────────────────────────────────────────────────────
 
 def _cancelled(job_id: str) -> bool:
@@ -184,11 +230,25 @@ def _apply_event(job: dict, event: dict) -> str | None:
     return None
 
 
-def run_job(job: dict) -> None:
-    """Execute one job to completion, updating its file as it goes."""
-    job["status"] = "running"
-    job["started_at"] = time.time()
+def _begin(job: dict) -> None:
+    if job.get("status") != "running":
+        job["status"] = "running"
+        job["started_at"] = time.time()
     _write(job)
+
+
+def run_job(job: dict) -> None:
+    """Dispatch one job to its transport; ACP falls back to headless on failure."""
+    if job.get("transport") == "acp":
+        _run_acp(job)
+    else:
+        job["transport"] = "headless"
+        _run_headless(job)
+
+
+def _run_headless(job: dict) -> None:
+    """Execute one job with ``dsh --profile headless``, updating its file as it goes."""
+    _begin(job)
     binary = find_dsh()
     if not binary:
         job.update(status="failed", error="找不到 dsh 可执行文件", ended_at=time.time())
@@ -264,6 +324,90 @@ def run_job(job: dict) -> None:
     _finish(job, final_text)
 
 
+def _payload_of(result: Any) -> dict:
+    """The dsh tool result is JSON text (or already a dict); hooks may append notes."""
+    if isinstance(result, dict):
+        return result
+    if not isinstance(result, str):
+        return {}
+    text = result.split("\n[contract]")[0]
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _acp_text(payload: dict) -> str:
+    text = str(payload.get("text") or "")
+    if text.strip():
+        return text
+    results = payload.get("results")
+    if isinstance(results, list):
+        parts: list[str] = []
+        for index, item in enumerate(results, 1):
+            if not isinstance(item, dict):
+                continue
+            body = str(item.get("text") or "").strip()
+            error = str(item.get("error") or "").strip()
+            parts.append(f"[任务{index}]\n{body or ('错误：' + error if error else '（空结果）')}")
+        return "\n\n".join(parts)
+    return ""
+
+
+def _fallback_headless(job: dict, reason: str) -> None:
+    logger.warning(
+        "dsh-delegation: job %s acp unavailable, falling back to headless: %s", job["id"], reason
+    )
+    job["transport"] = "headless"
+    job["fallback_reason"] = reason
+    _write(job)
+    _run_headless(job)
+
+
+def _run_acp(job: dict) -> None:
+    """Run ``dsh_session`` through the in-process ACP handler on this worker thread."""
+    _begin(job)
+    try:
+        import model_tools  # type: ignore
+    except Exception as exc:  # noqa: BLE001 - host package always optional here
+        _fallback_headless(job, f"import model_tools 失败：{exc}")
+        return
+    args = job.get("args")
+    if not isinstance(args, dict):
+        args = {"action": "prompt", "task": str(job.get("task") or "")}
+    try:
+        raw = model_tools.handle_function_call(
+            "dsh_session", dict(args), skip_pre_tool_call_hook=True
+        )
+    except Exception as exc:  # noqa: BLE001 - never let one failed call kill the job
+        _fallback_headless(job, f"handle_function_call 抛错：{exc}")
+        return
+
+    payload = _payload_of(raw)
+    text = _acp_text(payload)
+    ok = payload.get("ok") is not False and not payload.get("timed_out")
+    job["session_id"] = payload.get("session_id") or job.get("session_id")
+    job["turns"] = payload.get("turns") or job.get("turns") or 0
+    job["last_event"] = "acp"
+    job["elapsed_s"] = round(time.time() - job["started_at"], 1)
+    if ok and text:
+        job["status"] = "done"
+    else:
+        job["status"] = "failed"
+        detail = str(payload.get("error") or "").strip()
+        if detail:
+            job["error"] = detail
+        elif ok is False or payload.get("timed_out"):
+            job["error"] = "ACP 调用失败"
+        else:
+            job["error"] = "ACP 调用没有返回正文"
+    job["ended_at"] = time.time()
+    job["duration_s"] = round(job["ended_at"] - job["started_at"], 1)
+    _write(job)
+    _finish(job, text if ok else "")
+
+
 def _finish(job: dict, final_text: str) -> None:
     """Record the receipt verdict, audit the run, deliver the answer."""
     text = final_text or ""
@@ -281,7 +425,7 @@ def _finish(job: dict, final_text: str) -> None:
     _write(job)
     try:
         audit.write({
-            "tool": "dsh_agent", "action": None, "status": "async",
+            "tool": job.get("tool") or "dsh_agent", "action": None, "status": "async",
             "ok": job["status"] == "done", "cwd": job["cwd"],
             "cwd_explicit": True, "session_known": False,
             "guarded": True, "bank": job["bank"], "bank_reason": "async job",
@@ -294,6 +438,9 @@ def _finish(job: dict, final_text: str) -> None:
             "session_id": job.get("session_id"), "text_chars": len(text),
             "fanout": None, "job_id": job["id"], "async": True,
             "job_status": job["status"],
+            "offload_reason": job.get("offload_reason"),
+            "transport": job.get("transport") or "headless",
+            "poll_blocked": False,
         })
     except Exception:  # noqa: BLE001 - audit failures never break the run
         logger.warning("dsh-delegation: async audit failed for %s", job["id"], exc_info=True)
@@ -384,14 +531,23 @@ def submit(
     has_brief: bool | None = None,
     runner: Callable[[dict], None] | None = None,
     start: bool = True,
+    transport: str = "headless",
+    tool: str = "dsh_agent",
+    args: dict | None = None,
+    offload_reason: str | None = None,
 ) -> dict:
     """Create the job record and (by default) start it on a daemon thread."""
     runner = runner or run_job
     job_id = uuid.uuid4().hex[:6]
+    transport = transport if transport in TRANSPORTS else "headless"
     job = {
         "id": job_id,
         "status": "queued",
         "task": task,
+        "args": dict(args) if isinstance(args, dict) else {"task": task},
+        "tool": tool,
+        "transport": transport,
+        "offload_reason": offload_reason,
         "cwd": cwd,
         "bank": bank_name,
         "session_key": session_key,
@@ -400,6 +556,7 @@ def submit(
         "turns": 0,
         "has_brief": has_brief,
         "delivered": False,
+        **_provenance(cwd),
     }
     _write(job)
     if start:
@@ -425,7 +582,7 @@ def notice(job: dict) -> str:
     path = _job_path(job["id"])
     return "\n".join([
         f"{NOTICE_PREFIX} 已派出 {job['id']}（后台执行，不占用本轮）",
-        f"  cwd={job['cwd']} → bank={job['bank']}",
+        f"  cwd={job['cwd']} → bank={job['bank']} · transport={job.get('transport') or 'headless'}",
         f"  预计上限 {job['timeout_s']:.0f} 秒；进度文件：{path}",
         f"  取消：写一个同名文件 {path.with_suffix('.cancel')}",
         "",

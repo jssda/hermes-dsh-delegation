@@ -171,7 +171,7 @@ class HookTest(unittest.TestCase):
             "dsh_session",
             {"action": "prompt", "session_id": sid, "task": "改 bug\n【派活说明】x\n【验收】pytest"},
         )
-        self.assertEqual(ok["action"], "modify")
+        self.assertEqual(ok["action"], "modify", ok.get("message"))
 
         plugin.post_tool_call(
             "dsh_session",
@@ -221,11 +221,14 @@ class HookTest(unittest.TestCase):
         self.assertIn("本机 node 在 nvm 下", out)
 
     def test_non_project_run_gets_no_contract_note(self) -> None:
-        # outside a project bank nothing is owed: no receipt, no reminder
+        # outside a project bank nothing is owed: no receipt, no reminder. The
+        # missing injection switch still has to be reported: this call lost its
+        # background channel and ran synchronously.
         raw = json.dumps({"ok": True, "text": "NOPROJ", "turns": 1, "session_id": "sid-np"})
-        self.assertIsNone(
-            plugin.transform_tool_result("dsh_agent", {"task": "x", "cwd": str(self.outside)}, raw)
-        )
+        out = plugin.transform_tool_result("dsh_agent", {"task": "x", "cwd": str(self.outside)}, raw)
+        self.assertTrue(out.startswith(plugin.DEGRADED_NOTICE))
+        self.assertIn("NOPROJ", out)
+        self.assertNotIn("[contract]", out)
 
     def test_start_gets_no_contract_note(self) -> None:
         # start returns no answer text by design; it must not be called an empty run
