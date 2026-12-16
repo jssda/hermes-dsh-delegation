@@ -1,7 +1,7 @@
 # 0.6 方案：默认异步 + 工作树隔离
 
 状态：已定稿（用户 2026-12-09 审核通过）。本文件是两个开发分支的基线。
-实现对齐：0.6.0 曾误写成单数 `.agent/worktrees/`，0.6.1 起按本文约定改为复数 `.agents/worktrees/`，`delegate.py new` 会把 `.git/info/exclude` 里的旧行迁移为新行并在工作树根写 `.gitignore` 内容 `*`。
+实现对齐：0.6.0 曾误写成单数 `.agent/worktrees/`，0.6.1 起按本文约定改为复数 `.agents/worktrees/`，`delegate.py new` 会把 `.git/info/exclude` 里的旧行迁移为新行并在工作树根写 `.gitignore` 内容 `*`。0.6.2 起 `delegate.py merge` / `drop` 放宽为可操作 `.agents/worktrees/` 下任意合法工作树（含 dsh 建的 `dsh-<8hex>` 树），分支以 `git worktree list` 为准；`new` 仍只建 `hermes-dsh-<slug>-<4hex>`。
 
 ## 0. 目标与非目标
 
@@ -27,6 +27,8 @@
 
 `dsh` 自己建的树用 `dsh-` 前缀，本插件的树用 `hermes-dsh-` 前缀，一眼可分。
 
+`new` 只生成并接受上表的 `hermes-dsh-<slug>-<4hex>` 名字与 `hermes-dsh/<slug>-<4hex>` 分支。`merge` / `drop` 放宽到 `<repo>/.agents/worktrees/` 下任意合法工作树名（拒绝空名、以 `.` 开头、含 `/`、`\` 或 `..`），因此也能操作 dsh 建的 `dsh-<8hex>` 树；目标必须出现在 `git worktree list` 且在受管根目录下，分支一律读取条目里的实际 `branch`（`dsh-xxxxxxxx` 树合并/删除的是同名分支，不猜 `hermes-dsh/` 前缀；`--keep-branch` 仍生效）。
+
 ## 2. 需求一：默认异步（无配置项）
 
 - **行为**：`dsh_agent` 与 `dsh_session`（`prompt` / `fanout` / 带 task 的 `resume`）一律不在本轮执行，转后台 job；task 含 `[同步]` 时走原同步路径（唯一 opt-out）。没有 `async.mode`，没有开关，默认就是 always。
@@ -48,10 +50,10 @@
 `scripts/delegate.py`（纯标准库，argparse，运维脚本）：
 
 ```
-new   --repo R --task slug             → worktree add -b；写 exclude；软链 skills；输出 JSON
-list  --repo R                         → 树/分支/base/是否有 running job
-merge --repo R --name N [--no-ff]      → 主检出合并；冲突非 0 退出，不自动解
-drop  --repo R --name N [--keep-branch] → worktree remove --force（+ branch -D）
+new   --repo R --task slug             → worktree add -b（只建 hermes-dsh-<slug>-<4hex>）；写 exclude；软链 skills；输出 JSON
+list  --repo R                         → 树/分支/base/是否有 running job（两类树都列出）
+merge --repo R --name N [--no-ff]      → 主检出合并 N 在 git worktree list 中的实际分支；冲突非 0 退出，不自动解
+drop  --repo R --name N [--keep-branch] → worktree remove --force（+ 删除实际分支，--keep-branch 保留）
 ```
 
 ## 4. 系统提示与文档

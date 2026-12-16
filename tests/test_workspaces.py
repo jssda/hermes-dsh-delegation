@@ -286,6 +286,85 @@ class DelegateMergeDrop(Base):
         self.assertTrue(outside.exists())
 
 
+class DelegateDshWorktree(Base):
+    def add_dsh_worktree(self, name: str = "dsh-1a2b3c4d", outside: bool = False) -> Path:
+        if outside:
+            path = self.root / name
+            arg = str(path)
+        else:
+            (self.repo / ".agents" / "worktrees").mkdir(parents=True, exist_ok=True)
+            path = self.repo / ".agents" / "worktrees" / name
+            arg = f".agents/worktrees/{name}"
+        _git(self.repo, "worktree", "add", "-q", "-b", name, arg, "HEAD")
+        return path
+
+    def test_merge_dsh_worktree_merges_its_branch(self) -> None:
+        wt = self.add_dsh_worktree("dsh-1a2b3c4d")
+        (wt / "dsh-feature.txt").write_text("dsh\n", encoding="utf-8")
+        _git(wt, "add", "dsh-feature.txt")
+        _git(wt, "commit", "-q", "-m", "dsh feature")
+
+        proc = self.delegate("merge", "--repo", str(self.repo), "--name", "dsh-1a2b3c4d")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.repo / "dsh-feature.txt").exists())
+        merged = _git(
+            self.repo, "merge-base", "--is-ancestor", "dsh-1a2b3c4d", "HEAD", check=False
+        )
+        self.assertEqual(merged.returncode, 0)
+
+    def test_drop_dsh_worktree_removes_tree_and_actual_branch(self) -> None:
+        wt = self.add_dsh_worktree("dsh-1a2b3c4d")
+        proc = self.delegate("drop", "--repo", str(self.repo), "--name", "dsh-1a2b3c4d")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["branch"], "dsh-1a2b3c4d")
+        self.assertTrue(payload["branch_deleted"])
+        self.assertFalse(wt.exists())
+        self.assertNotEqual(
+            _git(self.repo, "show-ref", "--verify", "--quiet", "refs/heads/dsh-1a2b3c4d",
+                 check=False).returncode,
+            0,
+        )
+
+    def test_drop_dsh_worktree_keep_branch_keeps_actual_branch(self) -> None:
+        wt = self.add_dsh_worktree("dsh-deadbeef")
+        proc = self.delegate(
+            "drop", "--repo", str(self.repo), "--name", "dsh-deadbeef", "--keep-branch"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(wt.exists())
+        self.assertEqual(
+            _git(self.repo, "show-ref", "--verify", "--quiet", "refs/heads/dsh-deadbeef",
+                 check=False).returncode,
+            0,
+        )
+
+    def test_drop_rejects_path_traversal_names(self) -> None:
+        for name in ("../evil", "a/b", "a\\b", ".hidden", "..", "ok..evil", ""):
+            proc = self.delegate("drop", "--repo", str(self.repo), "--name", name)
+            self.assertNotEqual(proc.returncode, 0, name)
+            self.assertIn("名字不合法", proc.stderr)
+            self.assertNotIn("hermes-dsh-<slug>", proc.stderr)
+
+    def test_merge_and_drop_reject_outside_worktree_with_same_name(self) -> None:
+        name = "dsh-9f8e7d6c"
+        outside = self.add_dsh_worktree(name, outside=True)
+        for command in ("drop", "merge"):
+            proc = self.delegate(command, "--repo", str(self.repo), "--name", name)
+            self.assertNotEqual(proc.returncode, 0, command)
+            self.assertIn("找不到工作树", proc.stderr)
+            self.assertNotIn("hermes-dsh-<slug>", proc.stderr)
+        self.assertTrue(outside.exists())
+
+    def test_new_only_generates_hermes_dsh_names(self) -> None:
+        data = self.new("dsh-named")
+        name = Path(data["path"]).name
+        self.assertTrue(NAME_RE.fullmatch(name), name)
+        self.assertTrue(name.startswith("hermes-dsh-"))
+        self.assertFalse(name.startswith("dsh-"))
+        self.assertEqual(data["branch"], "hermes-dsh/" + name[len("hermes-dsh-"):])
+
+
 class WorkspaceCheck(Base):
     def setUp(self) -> None:
         super().setUp()

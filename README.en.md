@@ -79,6 +79,15 @@ plugins:
 
 Only `dsh_agent` is offloadable today; `dsh_session` stays synchronous.
 
+## Worktrees and concurrency
+
+The plugin never creates, merges or removes worktrees; it only asserts. Worktree operations go through the ops script `scripts/delegate.py` (not registered as a plugin tool):
+
+- `new` creates `<repo>/.agents/worktrees/hermes-dsh-<slug>-<4hex>` on branch `hermes-dsh/<slug>-<4hex>`; it is the only naming it generates.
+- `list` shows both plugin-created trees and dsh-created trees.
+- `merge` / `drop` accept any valid worktree directory name under `<repo>/.agents/worktrees/`, including the `dsh-<8hex>` trees created by dsh's experimental worktree plugin. The name must not be empty, start with `.`, or contain `/`, `\` or `..`; the tree must appear in `git worktree list` and live under the managed root.
+- The branch is always the actual branch reported by `git worktree list`, never guessed from the name. `drop` deletes that branch unless `--keep-branch` is passed.
+
 ## Requirements
 
 Hermes `>= 0.22` (three hooks), the `dsh` plugin (`haroon0x/hermes-dsh`, 2.x) for `dsh_agent`/`dsh_session`, the dsh CLI, and — optional but the point of all this — Hindsight. Without Hindsight there are no project banks, so the plugin stays silent.
@@ -145,7 +154,7 @@ Same rules Hindsight uses, in order: no config → do nothing; outside `optInPat
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 83 tests, no Hermes/dsh/token needed
+python3 -m unittest discover -s tests   # 174 tests, no Hermes/dsh/token needed
 python3 scripts/report.py               # audit summary
 ```
 

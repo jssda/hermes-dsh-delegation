@@ -209,6 +209,8 @@ python3 scripts/delegate.py merge --repo ~/project/shop-api --name hermes-dsh-as
 python3 scripts/delegate.py drop --repo ~/project/shop-api --name hermes-dsh-async-refactor-9f3c
 ```
 
+`new` 只生成 `hermes-dsh-<slug>-<4hex>` 命名的树；`merge` / `drop` 可操作 `<repo>/.agents/worktrees/` 下**所有**合法工作树（包含 dsh 官方实验性 worktree 插件建出的 `dsh-<8hex>` 树，如 `dsh-1a2b3c4d`），名字不能为空、不能以 `.` 开头、不能包含 `/`、`\` 或 `..`，且目标必须出现在 `git worktree list` 中并位于受管根目录下。分支名不靠命名猜测，一律取 `git worktree list` 里的实际分支（所以 dsh 树合并/删除的是同名 `dsh-xxxxxxxx` 分支，不是 `hermes-dsh/...`）；`drop --keep-branch` 可保留该分支。`list` 同时列出两类树。
+
 `pre_tool_call` 里三条硬断言，命中就 block：
 
 1. **必须在受管工作树里**：cwd 的 git toplevel 要在 `<repo>/.agents/worktrees/` 下，否则给出该建树命令。建树时会在 `<repo>/.agents/worktrees/.gitignore` 写 `*`，并在 `.git/info/exclude` 幂等写入 `.agents/worktrees/`（旧的单数路径行会自动迁移替换）。
@@ -564,7 +566,7 @@ python3 scripts/report.py --json     # 机器可读
 ```bash
 git clone git@github.com:jssda/hermes-dsh-delegation.git ~/project/hermes-dsh-delegation
 cd ~/project/hermes-dsh-delegation
-python3 -m unittest discover -s tests    # 168 个测试，不需要 Hermes、dsh 或 token
+python3 -m unittest discover -s tests    # 174 个测试，不需要 Hermes、dsh 或 token
 ```
 
 - 本地开发：把仓库软链到 `~/.hermes/plugins/` 下，改完 `disable`/`enable` 重载。这样装 `hermes plugins update` 管不到。

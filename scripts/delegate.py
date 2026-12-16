@@ -2,8 +2,10 @@
 """工作树的建、列、合、删.
 
 插件本身不建树、不删树、不合并, 只做断言; 这个脚本是运维入口, 不注册成
-Hermes 工具. 固定布局: <repo>/.agents/worktrees/hermes-dsh-<slug>-<4hex>,
-分支 hermes-dsh/<slug>-<4hex>, base 是建树时 <repo> 的 HEAD.
+Hermes 工具. new 固定布局: <repo>/.agents/worktrees/hermes-dsh-<slug>-<4hex>,
+分支 hermes-dsh/<slug>-<4hex>, base 是建树时 <repo> 的 HEAD. merge/drop
+可操作 .agents/worktrees/ 下任意合法工作树名 (含 dsh 的 dsh-<8hex>),
+分支以 git worktree list 为准.
 """
 
 from __future__ import annotations
@@ -109,13 +111,18 @@ def _check_slug(slug: str) -> None:
 
 
 def _check_name(name: str) -> str:
-    if not NAME_RE.fullmatch(name or ""):
+    """merge/drop 接受受管目录下任意合法目录名, 只挡路径穿越."""
+    if (
+        not name
+        or name.startswith(".")
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+    ):
         raise DelegateError(
-            f"工作树名字不合法：{name!r}；要求形如 hermes-dsh-<slug>-<4hex>"
+            f"工作树名字不合法：{name!r}；不能为空、不能以 . 开头、不能包含 /、\\ 或 .."
         )
-    slug = name[len(NAME_PREFIX):-5]
-    _check_slug(slug)
-    return slug
+    return name
 
 
 def _branch_for(name: str) -> str:
@@ -376,7 +383,9 @@ def _cmd_drop(args: argparse.Namespace) -> int:
     path = Path(entry.get("path") or "")
     branch = entry.get("branch")
     if not branch and not entry.get("detached"):
-        branch = _branch_for(args.name)
+        # 只为 hermes-dsh 命名树保留旧兜底; dsh 树不猜 hermes-dsh/ 分支.
+        if NAME_RE.fullmatch(args.name):
+            branch = _branch_for(args.name)
 
     _git(repo, "worktree", "remove", "--force", str(path))
     branch_deleted = False
@@ -411,16 +420,16 @@ def _parser() -> argparse.ArgumentParser:
     listing.add_argument("--repo", required=True, help="主检出路径")
     listing.set_defaults(func=_cmd_list)
 
-    merge = sub.add_parser("merge", help="在主检出里合并某棵工作树")
+    merge = sub.add_parser("merge", help="在主检出里合并某棵工作树（分支取自 git worktree list）")
     merge.add_argument("--repo", required=True, help="主检出路径")
-    merge.add_argument("--name", required=True, help="工作树名字")
+    merge.add_argument("--name", required=True, help="工作树名字（.agents/worktrees/ 下的目录名）")
     merge.add_argument("--no-ff", action="store_true", help="强制生成合并提交")
     merge.set_defaults(func=_cmd_merge)
 
     drop = sub.add_parser("drop", help="删除工作树（可选保留分支）")
     drop.add_argument("--repo", required=True, help="主检出路径")
-    drop.add_argument("--name", required=True, help="工作树名字")
-    drop.add_argument("--keep-branch", action="store_true", help="保留 hermes-dsh 分支")
+    drop.add_argument("--name", required=True, help="工作树名字（.agents/worktrees/ 下的目录名）")
+    drop.add_argument("--keep-branch", action="store_true", help="保留分支（默认删除 git worktree list 里的实际分支）")
     drop.set_defaults(func=_cmd_drop)
     return parser
 
