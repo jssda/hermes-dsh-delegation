@@ -1,7 +1,7 @@
 """工作树隔离断言.
 
 pre_tool_call 调用 check(): 只有目标 git toplevel 位于
-<repo>/.agent/worktrees/ 下才允许写入; 主检出只放行 [只读] 任务; 同一工作树
+<repo>/.agents/worktrees/ 下才允许写入; 主检出只放行 [只读] 任务; 同一工作树
 已有 live owner 时拒绝并发写入. 取不到 git 信息时一律放行, 插件不负责建树、
 删树或合并.
 """
@@ -28,7 +28,7 @@ except ImportError:  # 顶层导入: 单测或临时探测
 logger = logging.getLogger(__name__)
 
 DSH_TOOLS = ("dsh_agent", "dsh_session")
-WORKTREES_DIR = Path(".agent") / "worktrees"
+WORKTREES_DIR = Path(".agents") / "worktrees"
 READ_ONLY_MARK = "[只读]"
 _TASK_ACTIONS = {"start", "prompt", "fanout"}
 _GIT_TIMEOUT = 5.0

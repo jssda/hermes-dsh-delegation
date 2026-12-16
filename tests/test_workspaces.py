@@ -125,6 +125,7 @@ class DelegateNew(Base):
         path = Path(data["path"])
         self.assertTrue(NAME_RE.fullmatch(path.name), path.name)
         self.assertTrue(path.is_dir())
+        self.assertEqual(path.parent.resolve(), (self.repo / ".agents" / "worktrees").resolve())
         self.assertEqual(data["repo"], str(self.repo.resolve()))
         self.assertEqual(data["base_oid"], self.base)
         self.assertEqual(data["branch"], "hermes-dsh/" + path.name[len("hermes-dsh-"):])
@@ -134,7 +135,11 @@ class DelegateNew(Base):
             data["branch"],
         )
         exclude = (Path(data["git_common_dir"]) / "info" / "exclude").read_text(encoding="utf-8")
-        self.assertEqual(exclude.splitlines().count(".agent/worktrees/"), 1)
+        self.assertEqual(exclude.splitlines().count(".agents/worktrees/"), 1)
+        self.assertNotIn(".agent/worktrees/", exclude.splitlines())
+        gitignore = path.parent / ".gitignore"
+        self.assertTrue(gitignore.is_file())
+        self.assertEqual(gitignore.read_text(encoding="utf-8").strip(), "*")
 
         link = path / ".dsh" / "skills"
         self.assertTrue(link.is_symlink())
@@ -143,7 +148,38 @@ class DelegateNew(Base):
         # 第二次建树仍应幂等, 不重复写 exclude
         self.new("other")
         exclude = (Path(data["git_common_dir"]) / "info" / "exclude").read_text(encoding="utf-8")
-        self.assertEqual(exclude.splitlines().count(".agent/worktrees/"), 1)
+        self.assertEqual(exclude.splitlines().count(".agents/worktrees/"), 1)
+
+    def test_fresh_repo_exclude_only_has_new_path(self) -> None:
+        data = self.new("fresh")
+        exclude = (Path(data["git_common_dir"]) / "info" / "exclude").read_text(encoding="utf-8")
+        patterns = [line for line in exclude.splitlines() if line.strip() and not line.startswith("#")]
+        self.assertEqual(patterns, [".agents/worktrees/"])
+
+    def test_old_exclude_line_is_migrated_without_duplicates(self) -> None:
+        common = Path(_git(self.repo, "rev-parse", "--git-common-dir").stdout.strip())
+        if not common.is_absolute():
+            common = self.repo / common
+        exclude = common / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("# keep me\n.agent/worktrees/\n", encoding="utf-8")
+
+        self.new("migrate")
+        lines = exclude.read_text(encoding="utf-8").splitlines()
+        self.assertIn("# keep me", lines)
+        self.assertNotIn(".agent/worktrees/", lines)
+        self.assertEqual(lines.count(".agents/worktrees/"), 1)
+        gitignore = self.repo / ".agents" / "worktrees" / ".gitignore"
+        self.assertEqual(gitignore.read_text(encoding="utf-8").strip(), "*")
+
+        # 旧行和新行同时存在时也只保留一条新行
+        exclude.write_text(
+            "\n".join([*lines, ".agent/worktrees/"]) + "\n", encoding="utf-8"
+        )
+        self.new("migrate-again")
+        lines = exclude.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn(".agent/worktrees/", lines)
+        self.assertEqual(lines.count(".agents/worktrees/"), 1)
 
     def test_invalid_slug_is_a_clear_error(self) -> None:
         proc = self.delegate("new", "--repo", str(self.repo), "--task", "Bad_Slug")
@@ -280,6 +316,17 @@ class WorkspaceCheck(Base):
         block = self.check("dsh_agent", {"task": "改 bug", "cwd": str(outside)})
         self.assertEqual(block["action"], "block")
         self.assertIn("scripts/delegate.py new", block["message"])
+        self.assertIn(".agents/worktrees/", block["message"])
+
+    def test_new_worktree_root_is_allowed_and_legacy_root_is_blocked(self) -> None:
+        self.assertIsNone(self.check("dsh_agent", {"task": "改 bug", "cwd": str(self.wt)}))
+        legacy_root = self.repo / ".agent" / "worktrees"
+        legacy = legacy_root / "hermes-dsh-legacy-abcd"
+        legacy_root.mkdir(parents=True, exist_ok=True)
+        _git(self.repo, "worktree", "add", "-q", "-b", "hermes-dsh/legacy-abcd", str(legacy))
+        block = self.check("dsh_agent", {"task": "改 bug", "cwd": str(legacy)})
+        self.assertEqual(block["action"], "block")
+        self.assertIn(".agents/worktrees/", block["message"])
 
     def test_non_git_directory_is_allowed(self) -> None:
         plain = self.root / "scratch"

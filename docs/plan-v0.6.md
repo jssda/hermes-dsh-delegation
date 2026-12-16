@@ -1,6 +1,7 @@
 # 0.6 方案：默认异步 + 工作树隔离
 
 状态：已定稿（用户 2026-12-09 审核通过）。本文件是两个开发分支的基线。
+实现对齐：0.6.0 曾误写成单数 `.agent/worktrees/`，0.6.1 起按本文约定改为复数 `.agents/worktrees/`，`delegate.py new` 会把 `.git/info/exclude` 里的旧行迁移为新行并在工作树根写 `.gitignore` 内容 `*`。
 
 ## 0. 目标与非目标
 
@@ -17,11 +18,11 @@
 
 | 项 | 值 |
 |---|---|
-| 根 | `<repo>/.agent/worktrees/`（复数，与 dsh 习惯对齐） |
+| 根 | `<repo>/.agents/worktrees/`（复数，与 dsh 习惯对齐） |
 | 名字 | `hermes-dsh-<slug>-<4hex>`，slug `^[a-z0-9][a-z0-9-]{1,40}$` |
 | 分支 | `hermes-dsh/<slug>-<4hex>` |
 | base | 派活时 `git -C <repo> rev-parse HEAD` |
-| 排除 | `.git/info/exclude` 幂等追加 `.agent/worktrees/`（不改 `.gitignore`） |
+| 排除 | `.git/info/exclude` 幂等追加 `.agents/worktrees/`（不改仓库 `.gitignore`；建树时另写 `.agents/worktrees/.gitignore` 内容 `*` 与 dsh 对齐） |
 | skills | 建树后软链 `.dsh/skills`、`.agents/skills`、`.claude/skills`（存在才链） |
 
 `dsh` 自己建的树用 `dsh-` 前缀，本插件的树用 `hermes-dsh-` 前缀，一眼可分。
@@ -38,7 +39,7 @@
 
 `workspaces.py` 三条断言，在现有 brief/acceptance 守卫之后执行：
 
-1. **必须在工作树里**：目标 `git rev-parse --show-toplevel` 要在 `<repo>/.agent/worktrees/` 下；否则 block，消息给出 `scripts/delegate.py new --repo … --task …`。
+1. **必须在工作树里**：目标 `git rev-parse --show-toplevel` 要在 `<repo>/.agents/worktrees/` 下；否则 block，消息给出 `scripts/delegate.py new --repo … --task …`。
 2. **一树一主**：该 toplevel 已有另一个 live owner（已知 dsh session 或 `status=running` 的 job）→ block，消息带 owner id、任务摘要、已跑时长。
 3. **主检出只读**：toplevel 等于主检出时，仅当 task 以 `[只读]` 开头才放行。
 
@@ -82,7 +83,7 @@ drop  --repo R --name N [--keep-branch] → worktree remove --force（+ branch -
 | 风险 | 处置 |
 |---|---|
 | `handle_function_call` 签名随 Hermes 版本变 | 取不到就降级 headless，测试用 fake |
-| `.agent/worktrees` 在仓内污染 `git status` | 建树时写 `.git/info/exclude`；merge 前自检 |
+| `.agents/worktrees` 在仓内污染 `git status` | 建树时写 `.git/info/exclude` 与 `.agents/worktrees/.gitignore`；merge 前自检 |
 | worktree 共享 `refs/objects` | 树里禁止 `git gc`/`fetch`/`branch -D`，由主检出执行 |
 | skills 不随树复制 | `delegate.py new` 软链，存在才链 |
 | 前端项目每棵树独立依赖 | 本仓纯 Python 不触发 |

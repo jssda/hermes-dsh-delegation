@@ -197,8 +197,18 @@ def _cancelled(job_id: str) -> bool:
     return _cancel_path(job_id).exists()
 
 
-def _spawn(task: str, cwd: str, binary: str):
-    cmd = [binary, "--profile", "headless", "--json", task]
+def _session_id_of(args: Any) -> str:
+    if not isinstance(args, dict):
+        return ""
+    return str(args.get("session_id") or "").strip()
+
+
+def _spawn(task: str, cwd: str, binary: str, session_id: str | None = None):
+    cmd = [binary, "--profile", "headless", "--json"]
+    sid = str(session_id or "").strip()
+    if sid:
+        cmd += ["--session-id", sid]
+    cmd.append(task)
     return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
         cmd,
         cwd=cwd,
@@ -223,7 +233,9 @@ def _apply_event(job: dict, event: dict) -> str | None:
         desc = event.get("input") if isinstance(event.get("input"), dict) else {}
         job["last_event"] = f"tool_call {job['last_tool']} {str(desc.get('description') or '')[:60]}".strip()
     elif kind == "final":
-        job["session_id"] = event.get("sessionId")
+        sid = event.get("sessionId")
+        if sid:
+            job["session_id"] = sid
         reason = event.get("reason") if isinstance(event.get("reason"), dict) else {}
         job["final_reason"] = reason.get("kind")
         return str(event.get("text") or "")
@@ -260,7 +272,8 @@ def _run_headless(job: dict) -> None:
     final_text = ""
     stderr_tail: list[str] = []
     try:
-        proc = _spawn(job["task"], job["cwd"], binary)
+        resume_of = str(job.get("resume_of") or _session_id_of(job.get("args"))).strip()
+        proc = _spawn(job["task"], job["cwd"], binary, resume_of)
     except Exception as exc:  # noqa: BLE001 - report anything the spawn threw
         job.update(status="failed", error=f"起进程失败：{exc}", ended_at=time.time())
         _write(job)
@@ -593,17 +606,21 @@ def submit(
     runner = runner or run_job
     job_id = uuid.uuid4().hex[:6]
     transport = transport if transport in TRANSPORTS else "headless"
+    job_args = dict(args) if isinstance(args, dict) else {"task": task}
+    resume_of = _session_id_of(job_args)
     job = {
         "id": job_id,
         "status": "queued",
         "task": task,
-        "args": dict(args) if isinstance(args, dict) else {"task": task},
+        "args": job_args,
         "tool": tool,
         "transport": transport,
         "offload_reason": offload_reason,
         "cwd": cwd,
         "bank": bank_name,
         "session_key": session_key,
+        "session_id": resume_of or None,
+        "resume_of": resume_of or None,
         "timeout_s": float(timeout_s),
         "created_at": time.time(),
         "turns": 0,

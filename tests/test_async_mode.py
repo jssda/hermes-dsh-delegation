@@ -96,7 +96,7 @@ class AsyncFixture(unittest.TestCase):
             check=True,
         )
         # 派活必须落在一棵受管工作树里 (0.6 的隔离断言); 单测也用真 worktree.
-        cls.worktree = cls.repo / ".agent" / "worktrees" / "hermes-dsh-async-0001"
+        cls.worktree = cls.repo / ".agents" / "worktrees" / "hermes-dsh-async-0001"
         subprocess.run(
             ["git", "-C", str(cls.repo), "worktree", "add", "-q", "-b",
              "hermes-dsh/async-0001", str(cls.worktree), "HEAD"],

@@ -2,7 +2,7 @@
 """工作树的建、列、合、删.
 
 插件本身不建树、不删树、不合并, 只做断言; 这个脚本是运维入口, 不注册成
-Hermes 工具. 固定布局: <repo>/.agent/worktrees/hermes-dsh-<slug>-<4hex>,
+Hermes 工具. 固定布局: <repo>/.agents/worktrees/hermes-dsh-<slug>-<4hex>,
 分支 hermes-dsh/<slug>-<4hex>, base 是建树时 <repo> 的 HEAD.
 """
 
@@ -19,8 +19,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-WORKTREES_DIR = ".agent/worktrees"
-EXCLUDE_PATTERN = ".agent/worktrees/"
+WORKTREES_DIR = ".agents/worktrees"
+EXCLUDE_PATTERN = ".agents/worktrees/"
+# 旧版误用的单数路径, 建树时从 .git/info/exclude 迁移到新路径.
+LEGACY_EXCLUDE_PATTERN = ".agent/worktrees/"
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 NAME_RE = re.compile(r"^hermes-dsh-[a-z0-9][a-z0-9-]{1,40}-[0-9a-f]{4}$")
 NAME_PREFIX = "hermes-dsh-"
@@ -238,9 +240,29 @@ def _write_exclude(repo: Path, common: Path) -> None:
         lines = exclude.read_text(encoding="utf-8").splitlines()
     except OSError:
         lines = []
-    if EXCLUDE_PATTERN not in lines:
-        lines.append(EXCLUDE_PATTERN)
-        exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    legacy_lines = {LEGACY_EXCLUDE_PATTERN, LEGACY_EXCLUDE_PATTERN.rstrip("/")}
+    migrated: list[str] = []
+    changed = False
+    for line in lines:
+        if line.strip() in legacy_lines:
+            changed = True
+            continue
+        migrated.append(line)
+    if EXCLUDE_PATTERN not in migrated:
+        migrated.append(EXCLUDE_PATTERN)
+        changed = True
+    if changed:
+        exclude.write_text("\n".join(migrated) + "\n", encoding="utf-8")
+
+
+def _write_root_gitignore(root: Path) -> None:
+    path = root / ".gitignore"
+    try:
+        if path.read_text(encoding="utf-8").strip() == "*":
+            return
+    except OSError:
+        pass
+    path.write_text("*\n", encoding="utf-8")
 
 
 def _link_skills(repo: Path, worktree: Path) -> None:
@@ -273,6 +295,7 @@ def _cmd_new(args: argparse.Namespace) -> int:
         raise DelegateError(f"git worktree add 失败：\n{detail}")
 
     _write_exclude(repo, common)
+    _write_root_gitignore(root)
     _link_skills(repo, path)
     print(json.dumps({
         "path": str(path),
@@ -289,7 +312,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
     root = _root(repo)
     running = _running_jobs()
     entries = _worktrees(repo)
-    # 主检出包含 .agent/worktrees, 所以 job 要归给路径最深的那个 worktree.
+    # 主检出包含 .agents/worktrees, 所以 job 要归给路径最深的那个 worktree.
     owners: dict[str, list[dict]] = {}
     for job in running:
         cwd = job.get("cwd")
@@ -375,7 +398,7 @@ def _cmd_drop(args: argparse.Namespace) -> int:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="delegate.py",
-        description="管理 <repo>/.agent/worktrees 下的隔离工作树（不合并到别的仓库）",
+        description="管理 <repo>/.agents/worktrees 下的隔离工作树（不合并到别的仓库）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

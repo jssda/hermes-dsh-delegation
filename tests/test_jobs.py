@@ -147,6 +147,99 @@ class JobLifecycle(unittest.TestCase):
         self.assertEqual(record["status"], "queued")
         self.assertEqual(record["session_key"], "k1")
 
+    def test_submit_keeps_requested_session_id(self) -> None:
+        job = jobs.submit(
+            task="续接任务", cwd=str(self.repo), bank_name="b", session_key="k1",
+            start=False, args={"task": "续接任务", "session_id": "session-resume-1"},
+        )
+        self.assertEqual(job["session_id"], "session-resume-1")
+        self.assertEqual(job["resume_of"], "session-resume-1")
+        record = json.loads(
+            (Path(os.environ["HERMES_DSH_DELEGATION_JOB_DIR"]) / f"{job['id']}.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(record["session_id"], "session-resume-1")
+        self.assertEqual(record["resume_of"], "session-resume-1")
+
+    def test_submit_without_session_id_has_no_resume_marker(self) -> None:
+        job = jobs.submit(task="新任务", cwd=str(self.repo), bank_name="b", session_key="k1",
+                          start=False, args={"task": "新任务", "session_id": "  "})
+        self.assertIsNone(job["session_id"])
+        self.assertIsNone(job["resume_of"])
+
+    def test_headless_spawn_passes_session_id_only_when_requested(self) -> None:
+        captured: list[list[str]] = []
+        original = jobs.subprocess.Popen
+
+        class Dummy:
+            pid = 1
+
+        def fake_popen(cmd, **kwargs):
+            captured.append(list(cmd))
+            return Dummy()
+
+        jobs.subprocess.Popen = fake_popen  # type: ignore[assignment]
+        try:
+            jobs._spawn("改 bug", str(self.repo), "/usr/bin/dsh")
+            jobs._spawn("续接", str(self.repo), "/usr/bin/dsh", "session-abc")
+        finally:
+            jobs.subprocess.Popen = original  # type: ignore[assignment]
+        self.assertEqual(
+            captured[0], ["/usr/bin/dsh", "--profile", "headless", "--json", "改 bug"]
+        )
+        self.assertEqual(
+            captured[1],
+            ["/usr/bin/dsh", "--profile", "headless", "--json",
+             "--session-id", "session-abc", "续接"],
+        )
+
+    def test_fake_dsh_receives_session_id_on_resume(self) -> None:
+        fake = Path(self.tmp.name) / "fake-dsh"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "sid = 'session-new'\n"
+            "if '--session-id' in sys.argv:\n"
+            "    sid = sys.argv[sys.argv.index('--session-id') + 1]\n"
+            "with open(__file__ + '.argv.json', 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sys.argv[1:], fh)\n"
+            "print(json.dumps({'type': 'final', 'text': '完成', 'sessionId': sid,"
+            " 'reason': {'kind': 'done'}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        original_find = jobs.find_dsh
+        jobs.find_dsh = lambda: str(fake)  # type: ignore[assignment]
+        try:
+            resumed = jobs.submit(
+                task="续接任务", cwd=str(self.repo), bank_name="b", session_key="k1",
+                start=False, transport="headless",
+                args={"task": "续接任务", "session_id": "session-resume-2"},
+            )
+            jobs.run_job(resumed)
+            resumed_argv = json.loads(
+                Path(str(fake) + ".argv.json").read_text(encoding="utf-8")
+            )
+            fresh = jobs.submit(
+                task="新任务", cwd=str(self.repo), bank_name="b", session_key="k1",
+                start=False, transport="headless", args={"task": "新任务"},
+            )
+            jobs.run_job(fresh)
+            fresh_argv = json.loads(
+                Path(str(fake) + ".argv.json").read_text(encoding="utf-8")
+            )
+        finally:
+            jobs.find_dsh = original_find  # type: ignore[assignment]
+        self.assertEqual(
+            resumed_argv,
+            ["--profile", "headless", "--json", "--session-id", "session-resume-2", "续接任务"],
+        )
+        self.assertEqual(resumed["status"], "done")
+        self.assertEqual(resumed["session_id"], "session-resume-2")
+        self.assertEqual(fresh_argv, ["--profile", "headless", "--json", "新任务"])
+        self.assertEqual(fresh["status"], "done")
+        self.assertEqual(fresh["session_id"], "session-new")
+
     def test_cancel_writes_marker(self) -> None:
         self.assertTrue(jobs.cancel("abc123"))
         self.assertTrue((Path(os.environ["HERMES_DSH_DELEGATION_JOB_DIR"]) / "abc123.cancel").exists())

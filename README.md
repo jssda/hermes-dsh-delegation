@@ -165,14 +165,14 @@ dsh 的工具调用本身是**同步**的：调一次，这一轮就等在返回
 ```python
 dsh_agent(task="把整个模块改成异步
 【派活说明】…
-【验收】pytest -q", cwd="/home/dev/project/shop-api/.agent/worktrees/hermes-dsh-async-1a2b")
+【验收】pytest -q", cwd="/home/dev/project/shop-api/.agents/worktrees/hermes-dsh-async-1a2b")
 ```
 
 这一次调用不会被真的执行，而是立刻返回一个任务号（下面是实测输出）：
 
 ```
 [dsh 后台] 已派出 ab0d10（后台执行，不占用本轮）
-  cwd=…/.agent/worktrees/hermes-dsh-async-1a2b → bank=coding-agent::shop-api
+  cwd=…/.agents/worktrees/hermes-dsh-async-1a2b → bank=coding-agent::shop-api
   预计上限 600 秒；进度文件：~/.hermes/state/dsh-jobs/ab0d10.json
   取消：写一个同名文件 ~/.hermes/state/dsh-jobs/ab0d10.cancel
 ```
@@ -186,7 +186,7 @@ dsh_agent(task="把整个模块改成异步
 | 取消 | 往同目录写一个 `<job>.cancel` 文件 |
 | 重启后没收到结果 | 插件启动时重扫 job 目录，把"已完成但没送到"的补投一次 |
 
-`dsh_agent` 走 `dsh --profile headless`；`dsh_session` 的 `prompt`/`fanout`/带 task 的 `resume` 走进程内 ACP handler，同样在后台线程里跑，取消文件和超时都会立即生效（被放弃的那次调用在后台收尾，结果丢弃）。
+`dsh_agent` 走 `dsh --profile headless`；`dsh_session` 的 `prompt`/`fanout`/带 task 的 `resume` 走进程内 ACP handler，同样在后台线程里跑，取消文件和超时都会立即生效（被放弃的那次调用在后台收尾，结果丢弃）。后台 headless 任务带 `session_id` 时也会追加 `--session-id <id>` 续接原 dsh 会话（0.6.1）。
 
 **要用这条通道，配置里必须有一行**，否则不会 offload：任务降级为同步执行，并在结果前面附一行告警：
 
@@ -203,7 +203,7 @@ plugins:
 
 ```bash
 python3 scripts/delegate.py new  --repo ~/project/shop-api --task async-refactor
-# → .agent/worktrees/hermes-dsh-async-refactor-9f3c  branch hermes-dsh/async-refactor-9f3c
+# → .agents/worktrees/hermes-dsh-async-refactor-9f3c  branch hermes-dsh/async-refactor-9f3c
 python3 scripts/delegate.py list --repo ~/project/shop-api
 python3 scripts/delegate.py merge --repo ~/project/shop-api --name hermes-dsh-async-refactor-9f3c
 python3 scripts/delegate.py drop --repo ~/project/shop-api --name hermes-dsh-async-refactor-9f3c
@@ -211,7 +211,7 @@ python3 scripts/delegate.py drop --repo ~/project/shop-api --name hermes-dsh-asy
 
 `pre_tool_call` 里三条硬断言，命中就 block：
 
-1. **必须在受管工作树里**：cwd 的 git toplevel 要在 `<repo>/.agent/worktrees/` 下，否则给出该建树命令。
+1. **必须在受管工作树里**：cwd 的 git toplevel 要在 `<repo>/.agents/worktrees/` 下，否则给出该建树命令。建树时会在 `<repo>/.agents/worktrees/.gitignore` 写 `*`，并在 `.git/info/exclude` 幂等写入 `.agents/worktrees/`（旧的单数路径行会自动迁移替换）。
 2. **一树一主**：这棵树已有另一个 live owner（已知 dsh 会话或 running 的 job）时拒绝。
 3. **主检出只读**：cwd 就是主检出的，只有 task 以 `[只读]` 开头才放行。
 
@@ -564,7 +564,7 @@ python3 scripts/report.py --json     # 机器可读
 ```bash
 git clone git@github.com:jssda/hermes-dsh-delegation.git ~/project/hermes-dsh-delegation
 cd ~/project/hermes-dsh-delegation
-python3 -m unittest discover -s tests    # 83 个测试，不需要 Hermes、dsh 或 token
+python3 -m unittest discover -s tests    # 168 个测试，不需要 Hermes、dsh 或 token
 ```
 
 - 本地开发：把仓库软链到 `~/.hermes/plugins/` 下，改完 `disable`/`enable` 重载。这样装 `hermes plugins update` 管不到。
