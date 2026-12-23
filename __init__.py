@@ -57,8 +57,9 @@ DEGRADED_NOTICE = (
 
 SYSTEM_PROMPT = """## dsh 调度
 - 用户更愿意把开发任务交给 dsh 执行，而不是自己动手写代码。
-- 缺省异步：dsh_agent 和 dsh_session 的任务调用都不占本轮，立刻返回 job 号，完成后以「[dsh 后台]」消息注入。拿到 job 号就结束本轮——不要 sleep、不要轮询、不要读 job 文件等结果；确实要同步等结果时在 task 里写 [同步]。
-- 每次派活先建一棵隔离工作树，再用它当 cwd：`python3 scripts/delegate.py new --repo <repo> --task <slug>`。主检出只读（task 以 [只读] 开头才放行），一棵树同时只能有一个活着的任务；收工后先 merge 再 drop。
+- 缺省异步：dsh_agent 和 dsh_session 的任务调用都不占本轮，立刻返回 job 号，完成后以「[dsh 后台]」消息注入。本轮要派的任务都派出后再结束本轮——不要 sleep、不要轮询、不要读 job 文件等结果；确实要同步等结果时在 task 里写 [同步]。
+- 每次派活先建一棵隔离工作树，再用它当 cwd：`python3 scripts/delegate.py new --repo <repo> --task <slug>`（要并行就重复 `--task`，一次建好所有树）。主检出只读（task 以 [只读] 开头才放行），一棵树同时只能有一个活着的任务；收工后先 merge 再 drop。
+- 并行是安全的：「一棵树一个任务」只是树内约束，不同工作树互不共享状态，可以同时跑、同时写记忆。多个互不依赖的任务：先一口气建好各自的树，再在同一条回复里一次发出多个 dsh_agent 调用（每个 cwd 指向不同的树）；不要排成串行队列，也不要等前一个结果回来再派下一个。同一棵树上的第二个任务仍会被拦。
 - cwd 决定记忆库。任务落在项目目录（有独立 bank）时：必须显式传绝对 cwd，任务里写【派活说明】和【验收】，结束时交【收工回执】。
 - 其他目录不限制；工具按能力选（要取消/审批/看历史用 dsh_session（cancel/events/list），一次过用 dsh_agent）。
 - 读某个 dsh 会话（含你手动跑的）：dsh_sessions 找 id → dsh_read 速读 → dsh_detail 看某一轮。
@@ -514,7 +515,8 @@ def transform_tool_result(tool_name: str, args: dict | None = None, result: Any 
     if empty_run:
         note = (
             "\n\n[contract] dsh 这次返回空结果（ok=true 但没有正文）。"
-            "常见原因：同目录并发跑 headless、或会话被锁。请先确认任务是否真的执行，"
+            "常见原因：同一棵树（同一目录）里并发跑 headless、或会话被锁；"
+            "不同工作树之间并发不受影响。请先确认任务是否真的执行，"
             "不要把它当成「回执缺失」。"
         )
     else:

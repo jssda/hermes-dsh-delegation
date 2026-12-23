@@ -186,6 +186,53 @@ class DelegateNew(Base):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("slug", proc.stderr)
 
+    def test_repeated_task_creates_several_trees_in_one_call(self) -> None:
+        proc = self.delegate(
+            "new", "--repo", str(self.repo),
+            "--task", "alpha", "--task", "beta", "--task", "gamma",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        trees = payload["worktrees"]
+        self.assertEqual([item["slug"] for item in trees], ["alpha", "beta", "gamma"])
+        self.assertEqual(len({item["path"] for item in trees}), 3)
+        self.assertEqual(len({item["branch"] for item in trees}), 3)
+
+        porcelain = _git(self.repo, "worktree", "list", "--porcelain").stdout
+        listed = {
+            os.path.realpath(line.split(" ", 1)[1])
+            for line in porcelain.splitlines()
+            if line.startswith("worktree ")
+        }
+        for item in trees:
+            path = Path(item["path"])
+            self.assertTrue(NAME_RE.fullmatch(path.name), path.name)
+            self.assertTrue((path / "base.txt").is_file())
+            self.assertEqual(item["base_oid"], self.base)
+            self.assertEqual(item["branch"], "hermes-dsh/" + path.name[len("hermes-dsh-"):])
+            self.assertIn(os.path.realpath(str(path)), listed)
+            self.assertEqual(
+                _git(path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(),
+                item["branch"],
+            )
+        # 三棵树都指到同一个 base, 互不共享工作区
+        heads = {_git(Path(item["path"]), "rev-parse", "HEAD").stdout.strip() for item in trees}
+        self.assertEqual(heads, {self.base})
+
+    def test_invalid_slug_in_batch_rejects_before_creating_any(self) -> None:
+        proc = self.delegate(
+            "new", "--repo", str(self.repo), "--task", "ok-one", "--task", "Bad_Slug"
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("slug", proc.stderr)
+        root = self.repo / ".agents" / "worktrees"
+        self.assertFalse(root.exists())
+        porcelain = _git(self.repo, "worktree", "list", "--porcelain").stdout
+        self.assertEqual(
+            [line for line in porcelain.splitlines() if line.startswith("worktree ")],
+            [f"worktree {self.repo.resolve()}"],
+        )
+
     def test_non_git_repository_is_rejected(self) -> None:
         plain = self.root / "plain"
         plain.mkdir()

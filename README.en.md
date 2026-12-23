@@ -83,10 +83,12 @@ Only `dsh_agent` is offloadable today; `dsh_session` stays synchronous.
 
 The plugin never creates, merges or removes worktrees; it only asserts. Worktree operations go through the ops script `scripts/delegate.py` (not registered as a plugin tool):
 
-- `new` creates `<repo>/.agents/worktrees/hermes-dsh-<slug>-<4hex>` on branch `hermes-dsh/<slug>-<4hex>`; it is the only naming it generates.
+- `new` creates `<repo>/.agents/worktrees/hermes-dsh-<slug>-<4hex>` on branch `hermes-dsh/<slug>-<4hex>`; it is the only naming it generates. Repeating `--task` creates several trees in one call (output then becomes `{"worktrees": [...]}`), so a parallel fan-out needs only one command.
 - `list` shows both plugin-created trees and dsh-created trees.
 - `merge` / `drop` accept any valid worktree directory name under `<repo>/.agents/worktrees/`, including the `dsh-<8hex>` trees created by dsh's experimental worktree plugin. The name must not be empty, start with `.`, or contain `/`, `\` or `..`; the tree must appear in `git worktree list` and live under the managed root.
 - The branch is always the actual branch reported by `git worktree list`, never guessed from the name. `drop` deletes that branch unless `--keep-branch` is passed.
+
+Concurrency: one live owner per tree is a within-tree rule only. Different worktrees share no working state and run in parallel (verified: two tasks dispatched in the same reply overlap for their whole duration). Both the system prompt section and the dispatch notice tell the model to split independent tasks across trees and issue all their `dsh_agent` calls in one reply. Two headless runs in the *same* directory can come back "ok but empty" (dsh-side); the plugin flags that instead of calling it a missing receipt.
 
 ## Requirements
 

@@ -203,11 +203,15 @@ plugins:
 
 ```bash
 python3 scripts/delegate.py new  --repo ~/project/shop-api --task async-refactor
+# 一次建多棵（并行派活用）：重复 --task，输出 {"worktrees": [{path, branch, base_oid, slug}, ...]}
+python3 scripts/delegate.py new  --repo ~/project/shop-api --task async-refactor --task ui-cleanup
 # → .agents/worktrees/hermes-dsh-async-refactor-9f3c  branch hermes-dsh/async-refactor-9f3c
 python3 scripts/delegate.py list --repo ~/project/shop-api
 python3 scripts/delegate.py merge --repo ~/project/shop-api --name hermes-dsh-async-refactor-9f3c
 python3 scripts/delegate.py drop --repo ~/project/shop-api --name hermes-dsh-async-refactor-9f3c
 ```
+
+单个 `--task` 输出一个 JSON 对象（`path / branch / base_oid / repo / git_common_dir`），多个 `--task` 输出 `{"repo", "git_common_dir", "worktrees": [...]}`；中途某棵建失败会报错并列出已经建好的路径。
 
 `new` 只生成 `hermes-dsh-<slug>-<4hex>` 命名的树；`merge` / `drop` 可操作 `<repo>/.agents/worktrees/` 下**所有**合法工作树（包含 dsh 官方实验性 worktree 插件建出的 `dsh-<8hex>` 树，如 `dsh-1a2b3c4d`），名字不能为空、不能以 `.` 开头、不能包含 `/`、`\` 或 `..`，且目标必须出现在 `git worktree list` 中并位于受管根目录下。分支名不靠命名猜测，一律取 `git worktree list` 里的实际分支（所以 dsh 树合并/删除的是同名 `dsh-xxxxxxxx` 分支，不是 `hermes-dsh/...`）；`drop --keep-branch` 可保留该分支。`list` 同时列出两类树。
 
@@ -463,7 +467,8 @@ Hermes 网关是常驻进程，装完或改完要 `hermes plugins disable <名�
 不会，但它也**不是沙箱**。实测过：在 dsh 的默认权限档（只允许写工作区）下，它的 `write` 工具仍然能直接写工作区外的路径（比如 `/tmp`）；真正的文件边界要靠 dsh 那边的权限策略，不归这个插件管。
 
 **两个任务同时派给 dsh 会怎样？**
-同一个目录并发跑，dsh 有时会返回"成功但没有正文"。插件会把这种情况单独标出来，不会误判成"没交回执"。稳妥做法是同一个目录别并发。
+- **不同工作树**：互不冲突，真的并行跑。插件每次派活各起一个线程 + 独立 `dsh --profile headless` 子进程，cwd 各指一棵树；实测同一条回复里同时发出的两个任务重叠跑满全程、各自送回结果。系统提示词和派活回执里都会提醒模型这一点，并且可以先 `delegate.py new --task a --task b` 一次建好所有树，再一条回复里发多个 `dsh_agent`。
+- **同一棵树（同一目录）**：会被「一树一主」拦下；如果绕过插件直接在同一个目录并发跑 headless，dsh 有时会返回「成功但没有正文」——插件会把这种情况单独标出来，不会误判成「没交回执」。所以结论是：**同一棵树别并发，要并行就多开树**。
 
 **一次任务跑了十分钟被掐了？**
 不是 Hermes 的限制，是 dsh 插件自己的默认值：`dsh_agent` 和 `dsh_session` 的 `timeout_s` 默认 600 秒，可以显式传更大的值，上限 1800 秒。所以长任务有两种做法：派活时把 `timeout_s` 调大（最多半小时），或者拆成几轮，每轮做完交一次回执、下一轮用 `session_id` 续上。

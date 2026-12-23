@@ -413,5 +413,28 @@ class AsyncFixture(unittest.TestCase):
         self.assertEqual(record["base_oid"], head)
 
 
+class ParallelGuidance(unittest.TestCase):
+    """并行派活的文案既要写限制, 也要说明跨树并发是安全的."""
+
+    def test_system_prompt_states_cross_tree_parallelism(self) -> None:
+        prompt = plugin.SYSTEM_PROMPT
+        self.assertIn("并行是安全的", prompt)
+        self.assertIn("不同工作树互不共享状态", prompt)
+        self.assertIn("同一条回复里一次发出多个 dsh_agent", prompt)
+        self.assertNotIn("拿到 job 号就结束本轮", prompt)
+
+    def test_notice_tells_model_it_may_dispatch_more_this_turn(self) -> None:
+        notice = jobs.notice({
+            "id": "abc123",
+            "cwd": "/tmp/example",
+            "bank": "b",
+            "transport": "headless",
+            "timeout_s": 600.0,
+        })
+        self.assertIn("不同工作树互不冲突", notice)
+        self.assertIn("同一棵树仍只允许一个", notice)
+        self.assertIn("本轮要派的都派完再结束本轮", notice)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

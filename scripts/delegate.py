@@ -5,7 +5,8 @@
 Hermes 工具. new 固定布局: <repo>/.agents/worktrees/hermes-dsh-<slug>-<4hex>,
 分支 hermes-dsh/<slug>-<4hex>, base 是建树时 <repo> 的 HEAD. merge/drop
 可操作 .agents/worktrees/ 下任意合法工作树名 (含 dsh 的 dsh-<8hex>),
-分支以 git worktree list 为准.
+分支以 git worktree list 为准. new 重复给 --task 时一次建多棵树 (并行派活用),
+一棵时输出单个 JSON, 多棵时输出 {"worktrees": [...]}.
 """
 
 from __future__ import annotations
@@ -286,30 +287,49 @@ def _link_skills(repo: Path, worktree: Path) -> None:
 
 def _cmd_new(args: argparse.Namespace) -> int:
     repo = _resolve_repo(args.repo)
-    slug = args.task
-    _check_slug(slug)
+    slugs = list(args.task or [])
+    if not slugs:
+        raise DelegateError("缺少 --task")
+    for slug in slugs:
+        _check_slug(slug)
     base = _head(repo)
     common = _common_dir(repo)
     root = _root(repo)
     root.mkdir(parents=True, exist_ok=True)
-    name = _pick_name(repo, slug)
-    branch = _branch_for(name)
-    path = root / name
+    created: list[dict] = []
+    for slug in slugs:
+        name = _pick_name(repo, slug)
+        branch = _branch_for(name)
+        path = root / name
+        proc = _git(repo, "worktree", "add", "-b", branch, str(path), base, check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            done = "、".join(str(item["path"]) for item in created) or "无"
+            raise DelegateError(f"git worktree add 失败（已创建：{done}）：\n{detail}")
+        created.append({
+            "path": str(path),
+            "branch": branch,
+            "base_oid": base,
+            "slug": slug,
+        })
+        _write_exclude(repo, common)
+        _write_root_gitignore(root)
+        _link_skills(repo, path)
 
-    proc = _git(repo, "worktree", "add", "-b", branch, str(path), base, check=False)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise DelegateError(f"git worktree add 失败：\n{detail}")
-
-    _write_exclude(repo, common)
-    _write_root_gitignore(root)
-    _link_skills(repo, path)
+    if len(created) == 1:
+        only = created[0]
+        print(json.dumps({
+            "path": only["path"],
+            "branch": only["branch"],
+            "base_oid": only["base_oid"],
+            "repo": str(repo),
+            "git_common_dir": str(common),
+        }, ensure_ascii=False, indent=2))
+        return 0
     print(json.dumps({
-        "path": str(path),
-        "branch": branch,
-        "base_oid": base,
         "repo": str(repo),
         "git_common_dir": str(common),
+        "worktrees": created,
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -413,7 +433,13 @@ def _parser() -> argparse.ArgumentParser:
 
     new = sub.add_parser("new", help="新建工作树")
     new.add_argument("--repo", required=True, help="主检出路径")
-    new.add_argument("--task", required=True, help="slug（^[a-z0-9][a-z0-9-]{1,40}$）")
+    new.add_argument(
+        "--task",
+        required=True,
+        action="append",
+        metavar="SLUG",
+        help="slug（^[a-z0-9][a-z0-9-]{1,40}$）；重复给多个可一次建好几棵树",
+    )
     new.set_defaults(func=_cmd_new)
 
     listing = sub.add_parser("list", help="列出工作树与 running job")

@@ -655,6 +655,8 @@ def notice(job: dict) -> str:
         f"  cwd={job['cwd']} → bank={job['bank']} · transport={job.get('transport') or 'headless'}",
         f"  预计上限 {job['timeout_s']:.0f} 秒；进度文件：{path}",
         f"  取消：写一个同名文件 {path.with_suffix('.cancel')}",
+        "  并行：不同工作树互不冲突，可在同一条回复里一次发出多个 dsh 调用（同一棵树仍只允许一个）；",
+        "        本轮要派的都派完再结束本轮。",
         "",
         "不要 sleep、不要轮询：直接向用户说明任务已在后台，结束本轮；",
         "完成时结果会以「[dsh 后台]」开头的消息自动送达，届时再验收。",
